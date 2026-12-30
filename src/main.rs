@@ -2,8 +2,12 @@
 
 #[macro_use]
 mod i18n;
+mod autostart;
+mod child_job;
 mod config;
+mod gamepad_overlay;
 mod hotkeys;
+mod keyboard_overlay;
 mod presentmon;
 mod sensors;
 mod stutter;
@@ -11,13 +15,15 @@ mod stutter_analysis;
 mod stutter_etw;
 mod sysinfo_win;
 mod theme;
+mod tools_input;
+mod tray;
 mod vram;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -32,8 +38,8 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use sysinfo::{ProcessesToUpdate, System};
 
 use config::{
-    Config, GraphWindowConfig, LABEL_KEYS, OverlayVisibility, default_label, hex_to_rgb,
-    label_hints, validate_label,
+    Config, GraphWindowConfig, LABEL_KEYS, OverlayVisibility, TOOLS_OVERLAY_SCALE_MAX,
+    TOOLS_OVERLAY_SCALE_MIN, default_label, hex_to_rgb, label_hints, validate_label,
 };
 use hotkeys::{HotkeyAction, Hotkeys};
 use presentmon::{Metrics, PmEvent, PresentMonRunner, StatusKind, find_presentmon};
@@ -44,14 +50,20 @@ use stutter::{
     check_status_label, kind_label, kind_short_label, short_cause_label,
 };
 use sysinfo_win::{
-    GpuMonitor, HardwareInventory, SystemSummary, collect_hardware_inventory, collect_summary,
-    is_admin, relaunch_elevated,
+    GpuMonitor, HardwareInventory, RamSlotInventory, SystemSummary, collect_hardware_inventory,
+    collect_summary, is_admin, relaunch_elevated,
 };
 use theme::{AMBER, BG, BORDER, CARD, CARD2, FAINT, GREEN, MUTED, RED, TEXT};
+use tools_input::{InputMonitor, MonitorSnapshot};
 
 const APP_NAME: &str = "Fps Overlay Deteil";
-const VERSION: &str = "1.10.6";
+const VERSION: &str = "1.10.17";
 const OVERLAY_VIEWPORT: &str = "fps_overlay_window";
+const KEYBOARD_OVERLAY_VIEWPORT: &str = "fod_keyboard_overlay";
+const GAMEPAD_OVERLAY_VIEWPORT: &str = "fod_gamepad_overlay";
+const TOOLS_OVERLAY_MARGIN: f32 = 24.0;
+const EXIT_QUIT: u8 = 0;
+const EXIT_DORMANT_TRAY: u8 = 1;
 const HISTORY_SHORT: usize = 240;
 const HISTORY_LONG: usize = 3600;
 
@@ -61,6 +73,8 @@ struct Args {
     setup: bool,
     no_elevate: bool,
     move_mode: bool,
+    tray: bool,
+    autostart: bool,
 }
 
 fn parse_args() -> Args {
@@ -76,6 +90,8 @@ fn parse_args() -> Args {
             "--setup" => args.setup = true,
             "--no-elevate" => args.no_elevate = true,
             "--move" => args.move_mode = true,
+            "--tray" => args.tray = true,
+            "--autostart" => args.autostart = true,
             _ => {}
         }
         i += 1;
@@ -91,7 +107,23 @@ fn main() -> eframe::Result<()> {
     }
 
     let args = parse_args();
-    i18n::set(Config::load().language);
+    let mut startup_cfg = Config::load();
+    i18n::set(startup_cfg.language);
+
+    // Light dormant tray host: no UI, no OpenGL, no sensors/capture/hotkeys.
+    // Used by the Windows logon task (--autostart) and by a running app that
+    // hands off to the tray when the overlay is off.
+    if args.tray || args.autostart {
+        run_dormant_tray(args.tray);
+        return Ok(());
+    }
+
+    // Any already running FOD (active, hidden tray, or dormant) just gets an
+    // "open" request; the second process exits without prompting for UAC.
+    if tray::instance_exists() || tray::tray_host_present() {
+        signal_existing_instance();
+        return Ok(());
+    }
 
     if !cfg!(debug_assertions) && !args.no_elevate && !is_admin() {
         if relaunch_elevated() {
@@ -107,27 +139,163 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
+    let Some(instance) = tray::SingleInstance::acquire() else {
+        signal_existing_instance();
+        return Ok(());
+    };
+
     let icon = load_icon();
+    let startup_pos = restored_main_window_pos(&startup_cfg);
     let mut viewport = ViewportBuilder::default()
         .with_title(APP_NAME)
-        .with_inner_size([800.0, 760.0])
+        .with_inner_size([
+            startup_cfg.window_width as f32,
+            startup_cfg.window_height as f32,
+        ])
         .with_min_inner_size([740.0, 620.0])
         .with_resizable(true);
+    if let Some(pos) = startup_pos {
+        viewport = viewport.with_position(pos);
+    }
+    if startup_cfg.window_maximized {
+        viewport = viewport.with_maximized(true);
+    }
     if let Some(icon) = icon {
         viewport = viewport.with_icon(Arc::new(icon));
     }
 
     let options = NativeOptions {
         viewport,
-        centered: true,
+        centered: startup_pos.is_none(),
         ..Default::default()
     };
 
-    eframe::run_native(
+    let exit_disposition = Arc::new(AtomicU8::new(EXIT_QUIT));
+    let exit_for_app = Arc::clone(&exit_disposition);
+    let result = eframe::run_native(
         APP_NAME,
         options,
-        Box::new(move |cc| Ok(Box::new(FpsOverlayApp::new(cc, args)))),
-    )
+        Box::new(move |cc| {
+            Ok(Box::new(FpsOverlayApp::new(
+                cc,
+                args,
+                startup_cfg,
+                exit_for_app,
+            )))
+        }),
+    );
+
+    // The UI/OpenGL process is gone now; release the single-instance slot
+    // before starting a fresh light tray host for the overlay-off state.
+    drop(instance);
+    if result.is_ok() && exit_disposition.load(Ordering::SeqCst) == EXIT_DORMANT_TRAY {
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = std::process::Command::new(exe).arg("--tray").spawn();
+        }
+    }
+    result
+}
+
+fn signal_existing_instance() -> bool {
+    for _ in 0..30 {
+        if tray::post_open_to_existing() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
+fn run_dormant_tray(open_if_existing: bool) {
+    let Some(instance) = tray::SingleInstance::acquire() else {
+        if open_if_existing {
+            signal_existing_instance();
+        }
+        return;
+    };
+    let tooltip = format!("{APP_NAME} {VERSION}");
+    let Ok((mut host, rx)) = tray::start_tray(&tooltip, None) else {
+        return;
+    };
+    // Watchdog is independent of the UI/OpenGL process, so it keeps enforcing
+    // the configured VRAM limits while FOD sleeps in the light dormant tray.
+    let cfg = Config::load();
+    let _watchdog = if cfg.watch_processes.is_empty() {
+        None
+    } else {
+        let shared = Arc::new(Mutex::new(vram::MonitorShared::default()));
+        let watchdog = vram::Watchdog::start(shared);
+        watchdog.set_config(
+            cfg.watch_processes.clone(),
+            cfg.vram_threshold_mb.max(16) as u64,
+        );
+        Some(watchdog)
+    };
+    let action = rx.recv().unwrap_or(tray::TrayAction::Exit);
+    host.shutdown();
+    drop(host);
+    drop(_watchdog);
+    // Drop the single-instance mutex before launching the UI process; the
+    // tray host and its icon are already gone, so the new process takes over.
+    if action == tray::TrayAction::Open {
+        drop(instance);
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = std::process::Command::new(exe).spawn();
+        }
+    }
+}
+
+fn virtual_screen_bounds() -> Option<(i32, i32, i32, i32)> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN,
+    };
+    unsafe {
+        let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        let height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        if width > 0 && height > 0 {
+            Some((x, y, width, height))
+        } else {
+            None
+        }
+    }
+}
+
+/// Returns the saved main-window position if it is still reachable on the
+/// current virtual desktop. A monitor that was disconnected since the last
+/// session must not hide the main window off-screen.
+fn restored_main_window_pos(cfg: &Config) -> Option<egui::Pos2> {
+    let (x, y) = (cfg.window_x?, cfg.window_y?);
+    let mut pos = egui::pos2(x as f32, y as f32);
+    let scale = {
+        use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
+        let dpi = unsafe { GetDpiForSystem() };
+        if dpi >= 48 { dpi as f32 / 96.0 } else { 1.0 }
+    };
+    if let Some((vx, vy, vw, vh)) = virtual_screen_bounds() {
+        let (vx, vy, vw, vh) = (
+            vx as f32 / scale,
+            vy as f32 / scale,
+            vw as f32 / scale,
+            vh as f32 / scale,
+        );
+        let width = cfg.window_width as f32;
+        let height = cfg.window_height as f32;
+        // Require a visible strip of the title bar plus part of the window.
+        let margin_x = 96.0_f32.min(width * 0.5);
+        let margin_y = 40.0_f32.min(height * 0.5);
+        let min_x = vx - (width - margin_x);
+        let max_x = vx + vw - margin_x;
+        let min_y = vy;
+        let max_y = vy + vh - margin_y;
+        if pos.x < min_x || pos.x > max_x || pos.y < min_y || pos.y > max_y {
+            pos.x = pos.x.clamp(vx, (vx + vw - width).max(vx));
+            pos.y = pos.y.clamp(vy, (vy + vh - height).max(vy));
+        }
+    }
+    Some(pos)
 }
 
 fn load_icon() -> Option<egui::IconData> {
@@ -165,7 +333,7 @@ enum GraphKind {
     Physical,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
     Overview,
     Win,
@@ -177,6 +345,18 @@ enum Page {
 }
 
 impl Page {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Overview => "overview",
+            Self::Win => "win",
+            Self::Capture => "capture",
+            Self::Vram => "vram",
+            Self::Overlay => "overlay",
+            Self::Graphs => "graphs",
+            Self::Stutter => "stutter",
+        }
+    }
+
     fn title(self) -> &'static str {
         match self {
             Self::Overview => tr!("Overview", "Обзор"),
@@ -230,6 +410,12 @@ impl Page {
             Self::Stutter => theme::Icon::Bolt,
         }
     }
+}
+
+/// Every launch opens on Overview. `restore_page` remains in the config
+/// schema for compatibility but no longer selects the starting page.
+fn startup_page_for(_cfg: &Config) -> Page {
+    Page::Overview
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -457,6 +643,7 @@ struct OverlayData {
 
 struct FpsOverlayApp {
     cfg: Config,
+    main_hwnd: isize,
     summary: SystemSummary,
     system: System,
     gpu: GpuMonitor,
@@ -503,7 +690,25 @@ struct FpsOverlayApp {
     page: Page,
     preview_bg: PreviewBg,
     preview_show: bool,
-    tokens_open: bool,
+    customization_open: bool,
+    tools_open: bool,
+    tools_picker_open: bool,
+    tools_move_mode: bool,
+    tools_devices_open: bool,
+    tools_keyboard_open: bool,
+    tools_gamepad_open: bool,
+    tools_gamepad_custom_open: bool,
+    tools_position_open: bool,
+    tools_input: Option<InputMonitor>,
+    tools_snapshot: MonitorSnapshot,
+    /// Viewport woken by the input monitor while the main window cannot paint.
+    tools_wake_viewport: Arc<Mutex<Option<ViewportId>>>,
+    keyboard_overlay_pos: Option<egui::Pos2>,
+    keyboard_overlay_position_frames: u8,
+    keyboard_overlay_shown_last: bool,
+    gamepad_overlay_pos: Option<egui::Pos2>,
+    gamepad_overlay_position_frames: u8,
+    gamepad_overlay_shown_last: bool,
     graph_range: GraphRange,
     capture_started_at: Option<Instant>,
     capture_no_frames_since: Option<Instant>,
@@ -562,20 +767,59 @@ struct FpsOverlayApp {
     demo_force: bool,
     auto_start_at: Option<Instant>,
     auto_target: Option<String>,
+    resume_overlay_after_start: Option<bool>,
     setup_at: Option<Instant>,
     pending_language: Option<i18n::Language>,
     language_switch_at: Option<Instant>,
+    tray_host: Option<tray::TrayHost>,
+    tray_rx: Option<Receiver<tray::TrayAction>>,
+    tray_hidden: bool,
+    main_minimized: bool,
+    autostart_error: Option<String>,
+    exit_disposition: Arc<AtomicU8>,
+    allow_close: bool,
 }
 
 impl FpsOverlayApp {
-    fn new(cc: &CreationContext<'_>, args: Args) -> Self {
-        let mut cfg = Config::load();
+    fn new(
+        cc: &CreationContext<'_>,
+        args: Args,
+        mut cfg: Config,
+        exit_disposition: Arc<AtomicU8>,
+    ) -> Self {
         theme::install_fonts(&cc.egui_ctx);
         let (r, g, b) = hex_to_rgb(&cfg.color);
         theme::apply_style(&cc.egui_ctx, Color32::from_rgb(r, g, b));
+
+        let repaint_ctx = cc.egui_ctx.clone();
+        let (tray_host, tray_rx) = match tray::start_tray(
+            &format!("{APP_NAME} {VERSION}"),
+            Some(Arc::new(move || repaint_ctx.request_repaint())),
+        ) {
+            Ok((host, rx)) => (Some(host), Some(rx)),
+            Err(_) => (None, None),
+        };
+        let mut autostart_error = None;
+        let was_autostart = cfg.autostart;
+        if autostart::is_registered() {
+            cfg.autostart = true;
+            if let Ok(exe) = std::env::current_exe() {
+                if let Err(err) = autostart::install(&exe) {
+                    autostart_error = Some(err);
+                }
+            }
+        } else {
+            cfg.autostart = false;
+        }
+        let tools_overlays_were_enabled = cfg.reset_tools_overlays_for_startup();
+        if cfg.autostart != was_autostart || tools_overlays_were_enabled {
+            cfg.save();
+        }
+        let mut main_hwnd = 0isize;
         if let Ok(handle) = cc.window_handle() {
             if let RawWindowHandle::Win32(win) = handle.as_raw() {
-                sysinfo_win::set_dark_titlebar(win.hwnd.get() as *mut c_void);
+                main_hwnd = win.hwnd.get();
+                sysinfo_win::set_dark_titlebar(main_hwnd as *mut c_void);
             }
         }
 
@@ -586,6 +830,11 @@ impl FpsOverlayApp {
             cfg.show_graph_logical = false;
             cfg.show_graph_physical = false;
         }
+        let restore_move_mode = args.move_mode || cfg.restore_move_mode;
+        let restored_overlay_enabled = cfg.restore_overlay_enabled || restore_move_mode;
+        let restored_capture =
+            cfg.restore_capture_active && (cfg.capture_all || !cfg.process.trim().is_empty());
+        let restored_page = startup_page_for(&cfg);
         let label_drafts = LABEL_KEYS
             .iter()
             .map(|key| {
@@ -621,9 +870,14 @@ impl FpsOverlayApp {
         let initial_pos = egui::pos2(app_x(&cfg), app_y(&cfg));
         let initial_graph_range = GraphRange::from_key(&cfg.graph_range);
         let auto_target = args.auto;
-        let auto_start_at = auto_target
+        let mut auto_start_at = auto_target
             .as_ref()
             .map(|_| Instant::now() + Duration::from_millis(450));
+        let mut resume_overlay_after_start = None;
+        if auto_start_at.is_none() && restored_capture {
+            auto_start_at = Some(Instant::now() + Duration::from_millis(450));
+            resume_overlay_after_start = Some(restored_overlay_enabled);
+        }
         let setup_at = if args.setup {
             Some(Instant::now() + Duration::from_millis(550))
         } else {
@@ -651,6 +905,7 @@ impl FpsOverlayApp {
 
         let mut app = Self {
             cfg,
+            main_hwnd,
             summary,
             system,
             gpu,
@@ -669,8 +924,8 @@ impl FpsOverlayApp {
             status_text: tr!("Stopped", "Остановлено").to_owned(),
             admin: is_admin(),
             capture_active: false,
-            overlay_enabled: true,
-            move_mode: args.move_mode,
+            overlay_enabled: restored_overlay_enabled,
+            move_mode: restore_move_mode,
             target,
             processes: Vec::new(),
             process_paths: HashMap::new(),
@@ -690,27 +945,27 @@ impl FpsOverlayApp {
             gpu_usage: None,
             last_sys_refresh: Instant::now() - Duration::from_secs(1),
             last_gpu_refresh: Instant::now() - Duration::from_secs(2),
-            page: {
-                #[cfg(debug_assertions)]
-                {
-                    match std::env::var("FOD_START_PAGE").as_deref() {
-                        Ok("win") => Page::Win,
-                        Ok("capture") => Page::Capture,
-                        Ok("vram") => Page::Vram,
-                        Ok("overlay") => Page::Overlay,
-                        Ok("graphs") => Page::Graphs,
-                        Ok("stutter") => Page::Stutter,
-                        _ => Page::Overview,
-                    }
-                }
-                #[cfg(not(debug_assertions))]
-                {
-                    Page::Overview
-                }
-            },
+            page: restored_page,
             preview_bg: PreviewBg::Game,
             preview_show: true,
-            tokens_open: false,
+            customization_open: false,
+            tools_open: false,
+            tools_picker_open: false,
+            tools_move_mode: false,
+            tools_devices_open: false,
+            tools_keyboard_open: false,
+            tools_gamepad_open: false,
+            tools_gamepad_custom_open: false,
+            tools_position_open: false,
+            tools_input: None,
+            tools_snapshot: MonitorSnapshot::default(),
+            tools_wake_viewport: Arc::new(Mutex::new(None)),
+            keyboard_overlay_pos: None,
+            keyboard_overlay_position_frames: 0,
+            keyboard_overlay_shown_last: false,
+            gamepad_overlay_pos: None,
+            gamepad_overlay_position_frames: 0,
+            gamepad_overlay_shown_last: false,
             graph_range: initial_graph_range,
             capture_started_at: None,
             capture_no_frames_since: None,
@@ -771,13 +1026,22 @@ impl FpsOverlayApp {
             },
             auto_start_at,
             auto_target,
+            resume_overlay_after_start,
             setup_at,
             pending_language: None,
             language_switch_at: None,
+            tray_host,
+            tray_rx,
+            tray_hidden: false,
+            main_minimized: false,
+            autostart_error,
+            exit_disposition,
+            allow_close: false,
         };
         #[cfg(debug_assertions)]
         if std::env::var("FOD_FORCE_OVERLAY").is_ok() {
             app.move_mode = true;
+            app.overlay_enabled = true;
         }
         #[cfg(debug_assertions)]
         if std::env::var("FOD_DEMO_NOTICE").is_ok() {
@@ -1011,6 +1275,77 @@ impl FpsOverlayApp {
                 break;
             }
         }
+    }
+
+    fn hidden_repaint_delay(&self) -> Duration {
+        hidden_repaint_delay_for(
+            self.tools_overlay_driver().is_some(),
+            self.overlay_visible(),
+            self.capture_active,
+            self.any_graph_window_visible(),
+        )
+    }
+
+    fn tools_overlay_driver(&self) -> Option<ToolsOverlayDriver> {
+        tools_overlay_driver_for(
+            self.tray_hidden || self.main_minimized,
+            self.cfg.gamepad_overlay,
+            self.cfg.keyboard_overlay,
+        )
+    }
+
+    /// Requests the next frame. While the main window cannot paint (hidden
+    /// in the tray or minimized), eframe throttles repaint requests aimed at
+    /// it to 100 ms, so the visible tools-overlay window paces its own ~60 Hz
+    /// frames and the root window keeps only a slow fallback tick.
+    fn schedule_repaint(&mut self, ctx: &egui::Context) {
+        let driver = self.tools_overlay_driver();
+        if let Ok(mut slot) = self.tools_wake_viewport.lock() {
+            *slot = driver.map(ToolsOverlayDriver::viewport_id);
+        }
+        if let Some(driver) = driver {
+            ctx.request_repaint_after_for(Duration::from_millis(16), driver.viewport_id());
+            ctx.request_repaint_after(self.hidden_repaint_delay());
+        } else if self.tray_hidden {
+            ctx.request_repaint_after(self.hidden_repaint_delay());
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(if self.tools_overlays_visible() {
+                16
+            } else {
+                100
+            }));
+        }
+    }
+
+    /// Periodic work while the main window sits in the tray. eframe calls
+    /// `App::logic` even when the hidden root has no visible child viewport, so
+    /// capture, hotkeys, automation and tray transitions keep working without
+    /// any UI pass; only the state that a visible overlay/graph needs is updated.
+    fn hidden_tick(&mut self, ctx: &egui::Context) {
+        if self.allow_close {
+            return;
+        }
+        self.poll_events();
+        self.poll_hotkeys(ctx);
+        self.tick_automation();
+        self.check_hidden_overlay_state(ctx);
+        if self.allow_close {
+            return;
+        }
+        self.sync_tools_input(ctx);
+        self.sync_sensors();
+        self.refresh_metrics();
+        if self.overlay_visible() {
+            self.poll_watch_notices();
+            if let Some(due) = self.vram_refresh_due {
+                if Instant::now() >= due {
+                    self.vram_refresh_due = None;
+                    self.request_vram_refresh(ctx);
+                }
+            }
+        }
+        self.auto_save();
+        ctx.request_repaint_after(self.hidden_repaint_delay());
     }
 
     fn sync_watchdog(&self) {
@@ -1266,6 +1601,54 @@ impl FpsOverlayApp {
 
     fn overlay_visible(&self) -> bool {
         self.overlay_enabled && (self.capture_active || self.move_mode)
+    }
+
+    fn any_graph_window_visible(&self) -> bool {
+        self.graph_range != GraphRange::Off
+            && (self.cfg.show_graph_logical || self.cfg.show_graph_physical)
+    }
+
+    fn stutter_active(&self) -> bool {
+        self.capture_active && self.cfg.stutter_enabled
+    }
+
+    /// Work that needs the eframe/OpenGL process (and therefore prevents a
+    /// transition to the light dormant tray). VRAM Watch is intentionally not
+    /// here: it runs in the dormant `--tray` process when nothing needs the UI.
+    fn hidden_ui_needed(&self) -> bool {
+        hidden_ui_needed_for(
+            self.overlay_visible(),
+            self.any_graph_window_visible(),
+            self.capture_active,
+            self.tools_overlays_visible(),
+        )
+    }
+
+    /// Graph history is paused in the tray unless a floating graph window is
+    /// visible; in the normal window it keeps collecting as before.
+    fn graph_sampling_active(&self) -> bool {
+        graph_sampling_active_for(
+            self.tray_hidden,
+            self.graph_range == GraphRange::Off,
+            self.any_graph_window_visible(),
+        )
+    }
+
+    fn sync_sensors(&mut self) {
+        let graph_sampling = self.graph_sampling_active();
+        if sensors_needed_for(
+            !self.tray_hidden,
+            self.overlay_visible(),
+            self.stutter_active(),
+            graph_sampling,
+        ) {
+            self.sensors.ensure_running();
+        } else {
+            self.sensors.stop();
+            if self.sensor_state.updated.is_some() {
+                self.sensor_state = SensorSnapshot::default();
+            }
+        }
     }
 
     fn start_capture(&mut self) {
@@ -1577,7 +1960,7 @@ impl FpsOverlayApp {
         }
     }
 
-    fn poll_hotkeys(&mut self) {
+    fn poll_hotkeys(&mut self, ctx: &egui::Context) {
         let actions = self
             .hotkeys
             .as_ref()
@@ -1587,12 +1970,20 @@ impl FpsOverlayApp {
             match action {
                 HotkeyAction::ToggleOverlay => {
                     self.overlay_enabled = !self.overlay_enabled;
+                    if !self.overlay_enabled && self.move_mode {
+                        self.move_mode = false;
+                        self.save_overlay_position();
+                        self.overlay_size_sent = None;
+                    }
                     self.overlay_just_shown = self.overlay_visible() && !self.overlay_visible_last;
                 }
                 HotkeyAction::ToggleMove => self.toggle_move_mode(),
                 HotkeyAction::OpenVram => {
                     self.page = Page::Vram;
                     self.vram_request = true;
+                    if self.tray_hidden {
+                        self.restore_main_window(ctx);
+                    }
                 }
                 HotkeyAction::ManualFreeze => {
                     if self.capture_active && self.cfg.stutter_enabled {
@@ -1608,7 +1999,17 @@ impl FpsOverlayApp {
     }
 
     fn refresh_metrics(&mut self) {
-        if self.last_sys_refresh.elapsed() >= Duration::from_millis(500) {
+        let main_visible = !self.tray_hidden;
+        let overlay_visible = self.overlay_visible();
+        let graph_windows = self.any_graph_window_visible();
+        let graph_sampling = self.graph_sampling_active();
+        let stutter_active = self.stutter_active();
+        let need_system = main_visible || overlay_visible || graph_windows || stutter_active;
+        let need_gpu = main_visible || overlay_visible || stutter_active || graph_sampling;
+        let need_sensors = need_gpu;
+        let need_metrics = main_visible || self.capture_active;
+
+        if need_system && self.last_sys_refresh.elapsed() >= Duration::from_millis(500) {
             self.last_sys_refresh = Instant::now();
             self.system.refresh_cpu_usage();
             self.system.refresh_memory();
@@ -1620,7 +2021,7 @@ impl FpsOverlayApp {
                 0.0
             };
         }
-        if self.last_gpu_refresh.elapsed() >= Duration::from_secs(1) {
+        if need_gpu && self.last_gpu_refresh.elapsed() >= Duration::from_secs(1) {
             self.last_gpu_refresh = Instant::now();
             if let Some(value) = self.gpu.get() {
                 self.gpu_usage = Some(value);
@@ -1631,33 +2032,39 @@ impl FpsOverlayApp {
                 .into_iter()
                 .max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         }
-        self.sensor_state = self.sensors.snapshot();
-        self.cpu_mhz = self
-            .cpu_mhz_pdh
-            .or_else(|| sensors::logical_average(&self.sensor_state.cpu_clocks_mhz));
-        if self.cpu_mhz_max.is_none() {
-            self.cpu_mhz_max = self.cpu_mhz;
+        if need_sensors {
+            self.sensor_state = self.sensors.snapshot();
+            self.cpu_mhz = self
+                .cpu_mhz_pdh
+                .or_else(|| sensors::logical_average(&self.sensor_state.cpu_clocks_mhz));
+            if self.cpu_mhz_max.is_none() {
+                self.cpu_mhz_max = self.cpu_mhz;
+            }
         }
-        self.stutter_cpu.store(
-            (self.cpu.clamp(0.0, 100.0) * 10.0) as u32,
-            Ordering::Relaxed,
-        );
-        self.stutter_ram.store(
-            (self.ram.clamp(0.0, 100.0) * 10.0) as u32,
-            Ordering::Relaxed,
-        );
-        self.stutter_gpu.store(
-            self.gpu_usage
-                .map(|value| (value.clamp(0.0, 100.0) * 10.0) as u32)
-                .unwrap_or(u32::MAX),
-            Ordering::Relaxed,
-        );
-        if let Ok(metrics) = self.metrics.lock() {
-            let (fps, frame_ms, low1, low01) = metrics.snapshot();
-            self.fps = fps;
-            self.frame_ms = frame_ms;
-            self.low1 = low1;
-            self.low01 = low01;
+        if stutter_active {
+            self.stutter_cpu.store(
+                (self.cpu.clamp(0.0, 100.0) * 10.0) as u32,
+                Ordering::Relaxed,
+            );
+            self.stutter_ram.store(
+                (self.ram.clamp(0.0, 100.0) * 10.0) as u32,
+                Ordering::Relaxed,
+            );
+            self.stutter_gpu.store(
+                self.gpu_usage
+                    .map(|value| (value.clamp(0.0, 100.0) * 10.0) as u32)
+                    .unwrap_or(u32::MAX),
+                Ordering::Relaxed,
+            );
+        }
+        if need_metrics {
+            if let Ok(metrics) = self.metrics.lock() {
+                let (fps, frame_ms, low1, low01) = metrics.snapshot();
+                self.fps = fps;
+                self.frame_ms = frame_ms;
+                self.low1 = low1;
+                self.low01 = low01;
+            }
         }
         if self.capture_active {
             if self.fps > 0.0 {
@@ -1688,7 +2095,7 @@ impl FpsOverlayApp {
                 }
             }
         }
-        if self.last_graph_sample.elapsed() >= Duration::from_millis(250) {
+        if graph_sampling && self.last_graph_sample.elapsed() >= Duration::from_millis(250) {
             self.last_graph_sample = Instant::now();
             let logical: Vec<f32> = self.system.cpus().iter().map(|c| c.usage()).collect();
             let groups = sensors::physical_core_groups();
@@ -1706,15 +2113,13 @@ impl FpsOverlayApp {
                     })
                     .collect()
             };
-            if self.graph_range != GraphRange::Off {
-                self.graph_logical.push_back(logical);
-                self.graph_physical.push_back(physical);
-                while self.graph_logical.len() > HISTORY_SHORT {
-                    self.graph_logical.pop_front();
-                }
-                while self.graph_physical.len() > HISTORY_SHORT {
-                    self.graph_physical.pop_front();
-                }
+            self.graph_logical.push_back(logical);
+            self.graph_physical.push_back(physical);
+            while self.graph_logical.len() > HISTORY_SHORT {
+                self.graph_logical.pop_front();
+            }
+            while self.graph_physical.len() > HISTORY_SHORT {
+                self.graph_physical.pop_front();
             }
 
             let active = self.capture_active && self.fps > 0.0;
@@ -1724,35 +2129,33 @@ impl FpsOverlayApp {
                 push_history(&mut self.low1_history, self.low1 as f32, HISTORY_LONG);
                 push_history(&mut self.low01_history, self.low01 as f32, HISTORY_LONG);
             }
-            if self.graph_range != GraphRange::Off {
-                push_history(&mut self.cpu_load_history, self.cpu, HISTORY_LONG);
-                push_history(
-                    &mut self.gpu_load_history,
-                    self.gpu_usage.unwrap_or(0.0),
-                    HISTORY_LONG,
-                );
-                let fresh = self.sensor_state.fresh();
-                push_history(
-                    &mut self.cpu_temp_history,
-                    if fresh {
-                        self.sensor_state.cpu_temp_c.unwrap_or(0.0)
-                    } else {
-                        0.0
-                    },
-                    HISTORY_LONG,
-                );
-                push_history(
-                    &mut self.gpu_temp_history,
-                    if fresh {
-                        self.sensor_state.gpu_temp_c.unwrap_or(0.0)
-                    } else {
-                        0.0
-                    },
-                    HISTORY_LONG,
-                );
-            }
+            push_history(&mut self.cpu_load_history, self.cpu, HISTORY_LONG);
+            push_history(
+                &mut self.gpu_load_history,
+                self.gpu_usage.unwrap_or(0.0),
+                HISTORY_LONG,
+            );
+            let fresh = self.sensor_state.fresh();
+            push_history(
+                &mut self.cpu_temp_history,
+                if fresh {
+                    self.sensor_state.cpu_temp_c.unwrap_or(0.0)
+                } else {
+                    0.0
+                },
+                HISTORY_LONG,
+            );
+            push_history(
+                &mut self.gpu_temp_history,
+                if fresh {
+                    self.sensor_state.gpu_temp_c.unwrap_or(0.0)
+                } else {
+                    0.0
+                },
+                HISTORY_LONG,
+            );
         }
-        if self.capture_active && self.fps > 0.0 {
+        if main_visible && self.capture_active && self.fps > 0.0 {
             self.status_kind = StatusKind::Capturing;
             let target = if self.cfg.capture_all {
                 tr!("all windows", "все окна").to_owned()
@@ -1805,12 +2208,178 @@ impl FpsOverlayApp {
         tr_fmt!("My setup:\n{rows}", "Мой сетап:\n{rows}")
     }
 
+    fn sync_restore_state(&mut self) {
+        let page = self.page.key();
+        if self.cfg.restore_page != page {
+            self.cfg.restore_page = page.to_owned();
+            self.mark_dirty();
+        }
+        if self.cfg.restore_overlay_enabled != self.overlay_enabled {
+            self.cfg.restore_overlay_enabled = self.overlay_enabled;
+            self.mark_dirty();
+        }
+        if self.cfg.restore_move_mode != self.move_mode {
+            self.cfg.restore_move_mode = self.move_mode;
+            self.mark_dirty();
+        }
+        // While the delayed startup capture has not fired yet, keep the saved
+        // "capture was running" flag so a quick close does not lose it.
+        if self.auto_start_at.is_none() && self.cfg.restore_capture_active != self.capture_active {
+            self.cfg.restore_capture_active = self.capture_active;
+            self.mark_dirty();
+        }
+    }
+
+    fn capture_main_window_geometry(&mut self, ctx: &egui::Context) {
+        let (outer, inner, minimized, maximized, fullscreen) = ctx.input(|input| {
+            let viewport = input.viewport();
+            (
+                viewport.outer_rect,
+                viewport.inner_rect,
+                viewport.minimized,
+                viewport.maximized,
+                viewport.fullscreen,
+            )
+        });
+        // Ask Win32 directly whether the window is maximized/minimized.
+        // egui's viewport flags can lag one frame behind an animated maximize,
+        // which would otherwise save the maximized rectangle as the "normal"
+        // geometry and lose the real restored size/position.
+        let (live_minimized, live_maximized) = if self.main_hwnd != 0 {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, IsZoomed};
+            let hwnd = self.main_hwnd as *mut c_void;
+            unsafe { (IsIconic(hwnd) != 0, IsZoomed(hwnd) != 0) }
+        } else {
+            (minimized == Some(true), maximized == Some(true))
+        };
+        let is_maximized = live_maximized || maximized == Some(true);
+        if live_minimized || minimized == Some(true) || fullscreen == Some(true) {
+            return;
+        }
+        if self.cfg.window_maximized != is_maximized {
+            self.cfg.window_maximized = is_maximized;
+            self.mark_dirty();
+        }
+        if is_maximized {
+            // Keep the last normal geometry so un-maximizing after a restart
+            // returns to the same size and position.
+            return;
+        }
+        let (Some(outer), Some(inner)) = (outer, inner) else {
+            return;
+        };
+        let x = outer.min.x.round() as i32;
+        let y = outer.min.y.round() as i32;
+        let width = inner.width().round() as i32;
+        let height = inner.height().round() as i32;
+        if width < 200 || height < 200 {
+            return;
+        }
+        if self.cfg.window_x != Some(x)
+            || self.cfg.window_y != Some(y)
+            || self.cfg.window_width != width
+            || self.cfg.window_height != height
+        {
+            self.cfg.window_x = Some(x);
+            self.cfg.window_y = Some(y);
+            self.cfg.window_width = width;
+            self.cfg.window_height = height;
+            self.mark_dirty();
+        }
+    }
+
     fn auto_save(&mut self) {
+        self.save_overlay_position();
+        self.sync_restore_state();
         if self.dirty && self.last_save.elapsed() >= Duration::from_millis(600) {
-            self.save_overlay_position();
             self.cfg.save();
             self.dirty = false;
             self.last_save = Instant::now();
+        }
+    }
+
+    fn save_session_now(&mut self) {
+        self.save_overlay_position();
+        self.sync_restore_state();
+        self.cfg.process = self.target.trim().to_owned();
+        self.cfg.save();
+        self.dirty = false;
+        self.last_save = Instant::now();
+    }
+
+    fn request_close(&mut self, ctx: &egui::Context, disposition: u8) {
+        if self.allow_close {
+            return;
+        }
+        self.save_session_now();
+        self.exit_disposition.store(disposition, Ordering::SeqCst);
+        self.allow_close = true;
+        ctx.send_viewport_cmd(ViewportCommand::Close);
+        ctx.request_repaint();
+    }
+
+    fn poll_tray_actions(&mut self, ctx: &egui::Context) {
+        let actions: Vec<tray::TrayAction> = match &self.tray_rx {
+            Some(rx) => rx.try_iter().collect(),
+            None => Vec::new(),
+        };
+        for action in actions {
+            if self.allow_close {
+                continue;
+            }
+            match action {
+                tray::TrayAction::Open => self.restore_main_window(ctx),
+                tray::TrayAction::Exit => self.request_close(ctx, EXIT_QUIT),
+            }
+        }
+    }
+
+    /// Brings the main window back from the tray (or brings it to the front
+    /// when it is already visible) and resumes the full UI.
+    fn restore_main_window(&mut self, ctx: &egui::Context) {
+        if self.tray_hidden {
+            self.page = Page::Overview;
+        }
+        self.tray_hidden = false;
+        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(ViewportCommand::Focus);
+        ctx.request_repaint();
+    }
+
+    /// While the main window is hidden in the tray, leaving no visible overlay,
+    /// graph window or active capture means the app should release its
+    /// graphics/helper resources and become the light dormant tray host.
+    /// VRAM Watch keeps working there in its own watchdog thread.
+    fn check_hidden_overlay_state(&mut self, ctx: &egui::Context) {
+        if self.tray_hidden && !self.allow_close && !self.hidden_ui_needed() {
+            self.request_close(ctx, EXIT_DORMANT_TRAY);
+        }
+    }
+
+    fn apply_autostart(&mut self, enabled: bool) {
+        self.autostart_error = None;
+        let exe = match std::env::current_exe() {
+            Ok(exe) => exe,
+            Err(err) => {
+                self.autostart_error = Some(err.to_string());
+                return;
+            }
+        };
+        let result = if enabled {
+            autostart::install(&exe)
+        } else {
+            autostart::remove()
+        };
+        match result {
+            Ok(()) => {
+                self.cfg.autostart = enabled;
+                self.save_session_now();
+            }
+            Err(err) => {
+                self.cfg.autostart = autostart::is_registered();
+                self.autostart_error = Some(err);
+            }
         }
     }
 
@@ -2683,8 +3252,11 @@ impl FpsOverlayApp {
                     });
             });
 
-        if self.tokens_open {
-            self.tokens_modal(ctx);
+        if self.customization_open {
+            self.customization_modal(ctx);
+        }
+        if self.tools_open {
+            self.tools_modal(ctx);
         }
     }
 
@@ -2749,73 +3321,20 @@ impl FpsOverlayApp {
         }
 
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-            if tokens_button(ui) {
-                self.tokens_open = true;
+            if customization_button(ui) {
+                self.close_tools();
+                self.customization_open = true;
             }
-            ui.add_space(8.0);
+            ui.add_space(6.0);
+            let tools_active =
+                self.tools_open || self.cfg.keyboard_overlay || self.cfg.gamepad_overlay;
+            if tools_button(ui, tools_active) {
+                self.open_tools();
+            }
             if let Some(error) = &self.hotkey_error {
                 ui.add_space(5.0);
                 ui.label(RichText::new(error).size(8.0).color(RED));
             }
-            Frame::NONE
-                .fill(CARD)
-                .stroke(Stroke::new(1.0, theme::BORDER_SOFT))
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(Margin::symmetric(9, 8))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        theme::status_dot(
-                            ui,
-                            if self.capture_active {
-                                theme::GREEN
-                            } else {
-                                FAINT
-                            },
-                            self.capture_active,
-                        );
-                        ui.add_space(1.0);
-                        ui.label(
-                            RichText::new(if self.capture_active {
-                                tr!("ETW active", "ETW активно")
-                            } else {
-                                tr!("Waiting", "Ожидание")
-                            })
-                            .size(9.0)
-                            .color(if self.capture_active { TEXT } else { MUTED })
-                            .family(theme::semibold_family()),
-                        );
-                    });
-                    let target = if self.cfg.capture_all {
-                        tr!("All windows", "Все окна").to_owned()
-                    } else if self.target.trim().is_empty() {
-                        tr!("No target selected", "Цель не выбрана").to_owned()
-                    } else {
-                        self.target.clone()
-                    };
-                    ui.add(
-                        Label::new(
-                            RichText::new(target)
-                                .size(8.5)
-                                .color(if self.target.trim().is_empty() && !self.cfg.capture_all {
-                                    FAINT
-                                } else {
-                                    Color32::from_rgb(0xc3, 0xcd, 0xd9)
-                                })
-                                .family(FontFamily::Monospace),
-                        )
-                        .truncate(),
-                    );
-                    ui.label(
-                        RichText::new(tr_fmt!(
-                            "PresentMon {} · no injection",
-                            "PresentMon {} · без инжекта",
-                            presentmon::PRESENTMON_VERSION
-                        ))
-                        .size(7.8)
-                        .color(FAINT),
-                    );
-                });
         });
     }
 
@@ -3194,6 +3713,10 @@ impl FpsOverlayApp {
                 ),
             );
             ui.add_space(6.0);
+            if !hardware.ram_layout.is_empty() {
+                ram_slot_panel(ui, &hardware.ram_layout);
+                ui.add_space(9.0);
+            }
             if module_count == 0 {
                 ui.label(
                     RichText::new(tr!(
@@ -3234,8 +3757,8 @@ impl FpsOverlayApp {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
                             RichText::new(&module.slot)
-                                .size(8.8)
-                                .color(FAINT)
+                                .size(9.0)
+                                .color(theme::accent())
                                 .family(FontFamily::Monospace),
                         );
                     });
@@ -5502,6 +6025,48 @@ impl FpsOverlayApp {
         });
 
         ui.add_space(8.0);
+        theme::card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    theme::card_head(
+                        ui,
+                        tr!("Start with Windows", "Запуск с Windows"),
+                        tr!(
+                            "Launches at Windows sign-in in the light tray: no rendering, no overlay, no helpers until opened from the tray",
+                            "Запускается при входе в Windows в лёгком трее: без отрисовки, оверлея и помощников, пока вы не откроете FOD из трея"
+                        ),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let mut enabled = self.cfg.autostart;
+                    if theme::switch_color(ui, &mut enabled, theme::accent()) {
+                        self.apply_autostart(enabled);
+                    }
+                    ui.label(
+                        RichText::new(if enabled {
+                            tr!("Enabled", "Включено")
+                        } else {
+                            tr!("Disabled", "Отключено")
+                        })
+                        .size(9.0)
+                        .color(if enabled { TEXT } else { MUTED }),
+                    );
+                });
+            });
+            if let Some(err) = &self.autostart_error {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(tr_fmt!(
+                        "Could not update the autostart task: {err}",
+                        "Не удалось обновить задачу автозапуска: {err}"
+                    ))
+                    .size(8.8)
+                    .color(RED),
+                );
+            }
+        });
+
+        ui.add_space(8.0);
         theme::section(ui, "labels", tr!("Labels", "Надписи"), true, |ui| {
             self.labels_ui(ui, ctx);
         });
@@ -5536,6 +6101,7 @@ impl FpsOverlayApp {
             ui.add_space(4.0);
             changed |= theme::slider_row(
                 ui,
+                "font_size",
                 tr!("Font size", "Размер шрифта"),
                 &mut self.cfg.font_size,
                 8,
@@ -5545,6 +6111,7 @@ impl FpsOverlayApp {
             );
             changed |= theme::slider_row(
                 ui,
+                "background_opacity",
                 tr!("Background opacity", "Прозрачность фона"),
                 &mut self.cfg.opacity,
                 0,
@@ -6490,9 +7057,9 @@ impl FpsOverlayApp {
             .unwrap_or_else(|| "00:00:00".to_owned())
     }
 
-    fn tokens_modal(&mut self, ctx: &egui::Context) {
+    fn customization_modal(&mut self, ctx: &egui::Context) {
         let mut close = false;
-        egui::Modal::new(egui::Id::new("tokens_modal"))
+        egui::Modal::new(egui::Id::new("customization_modal"))
             .frame(
                 Frame::NONE
                     .fill(theme::CARD3)
@@ -6505,7 +7072,7 @@ impl FpsOverlayApp {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.label(
-                            RichText::new(tr!("Design tokens", "Токены дизайна"))
+                            RichText::new(tr!("Customization", "Кастомизация"))
                                 .size(12.0)
                                 .color(TEXT)
                                 .family(theme::semibold_family()),
@@ -6522,73 +7089,1649 @@ impl FpsOverlayApp {
                         }
                     });
                 });
-                ui.add_space(10.0);
-                token_section(ui, tr!("SURFACES", "ПОВЕРХНОСТИ"));
-                token_row(
-                    ui,
-                    theme::BG,
-                    tr!("Window background", "Фон окна"),
-                    "#090c10",
+                ui.add_space(12.0);
+                ui.label(
+                    RichText::new(tr!(
+                        "Customization settings will appear here soon.",
+                        "Настройки кастомизации появятся здесь позже."
+                    ))
+                    .size(10.0)
+                    .color(MUTED),
                 );
-                token_row(ui, theme::SIDEBAR, tr!("Sidebar", "Сайдбар"), "#0d1116");
-                token_row(ui, theme::CARD, tr!("Card", "Карточка"), "#13181f");
-                token_row(
-                    ui,
-                    theme::CARD2,
-                    tr!("Surface 2", "Поверхность 2"),
-                    "#181e27",
-                );
-                token_row(ui, theme::BORDER, tr!("Border", "Рамка"), "#232b36");
-                ui.add_space(6.0);
-                token_section(ui, tr!("ACCENT AND COMPONENTS", "АКЦЕНТ И КОМПОНЕНТЫ"));
-                token_row(
-                    ui,
-                    theme::accent(),
-                    tr!("Accent", "Акцент"),
-                    &self.cfg.color,
-                );
-                token_row(ui, self.cfg_color("cpu"), "CPU", &self.cfg.color_hex("cpu"));
-                token_row(ui, self.cfg_color("gpu"), "GPU", &self.cfg.color_hex("gpu"));
-                token_row(ui, self.cfg_color("ram"), "RAM", &self.cfg.color_hex("ram"));
-                token_row(
-                    ui,
-                    self.cfg_color("vram"),
-                    "VRAM",
-                    &self.cfg.color_hex("vram"),
-                );
-                ui.add_space(6.0);
-                token_section(ui, tr!("TYPOGRAPHY", "ТИПОГРАФИКА"));
+            });
+        if close {
+            self.customization_open = false;
+        }
+    }
+
+    fn reset_tools_folders(&mut self) {
+        self.tools_devices_open = false;
+        self.tools_keyboard_open = false;
+        self.tools_gamepad_open = false;
+        self.tools_gamepad_custom_open = false;
+        self.tools_position_open = false;
+    }
+
+    fn open_tools(&mut self) {
+        self.customization_open = false;
+        self.tools_open = true;
+        self.tools_picker_open = false;
+        self.tools_move_mode = false;
+        self.reset_tools_folders();
+    }
+
+    fn close_tools(&mut self) {
+        self.tools_open = false;
+        self.tools_picker_open = false;
+        self.tools_move_mode = false;
+        self.reset_tools_folders();
+    }
+
+    fn tools_modal(&mut self, ctx: &egui::Context) {
+        let mut close = false;
+        let mut select_kb: Option<String> = None;
+        let mut select_gp: Option<String> = None;
+        let max_scroll = (ctx.content_rect().height() - 150.0).clamp(320.0, 580.0);
+        let modal = egui::Modal::new(egui::Id::new("tools_modal"))
+            .frame(
+                Frame::NONE
+                    .fill(theme::CARD3)
+                    .stroke(Stroke::new(1.0, BORDER))
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(Margin::same(16)),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(if self.tools_picker_open { 660.0 } else { 480.0 });
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Segoe UI").size(11.0).color(TEXT));
+                    let (icon_rect, _) =
+                        ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+                    let painter = ui.painter();
+                    painter.rect_filled(
+                        icon_rect,
+                        CornerRadius::same(8),
+                        theme::with_alpha(theme::accent(), 26),
+                    );
+                    painter.rect_stroke(
+                        icon_rect,
+                        CornerRadius::same(8),
+                        Stroke::new(1.0, theme::with_alpha(theme::accent(), 90)),
+                        egui::StrokeKind::Inside,
+                    );
+                    theme::paint_icon(
+                        painter,
+                        Rect::from_center_size(icon_rect.center(), Vec2::splat(17.0)),
+                        if self.tools_picker_open {
+                            theme::Icon::Keyboard
+                        } else {
+                            theme::Icon::Tools
+                        },
+                        theme::accent(),
+                        1.6,
+                    );
+                    ui.add_space(2.0);
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new(if self.tools_picker_open {
+                                tr!("Keys on the overlay", "Клавиши на оверлее")
+                            } else {
+                                tr!("Tools", "Инструменты")
+                            })
+                            .size(13.0)
+                            .color(TEXT)
+                            .family(theme::semibold_family()),
+                        );
+                        ui.label(
+                            RichText::new(if self.tools_picker_open {
+                                tr!(
+                                    "Choose which keys the keyboard overlay shows",
+                                    "Выберите, какие клавиши показывает оверлей клавиатуры"
+                                )
+                            } else {
+                                tr!(
+                                    "Keyboard and gamepad overlays",
+                                    "Оверлеи клавиатуры и геймпада"
+                                )
+                            })
+                            .size(9.0)
+                            .color(FAINT),
+                        );
+                    });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new("12 px · body").size(8.0).color(FAINT));
+                        if icon_button(ui, theme::Icon::Close, 26.0) {
+                            close = true;
+                        }
                     });
                 });
-                ui.horizontal(|ui| {
+                ui.add_space(12.0);
+                egui::ScrollArea::vertical()
+                    .max_height(max_scroll)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        if self.tools_picker_open {
+                            self.tools_key_picker(ui);
+                        } else {
+                            let mut devices_open = self.tools_devices_open;
+                            theme::section_state(
+                                ui,
+                                tr!("Input devices", "Устройства ввода"),
+                                &mut devices_open,
+                                |ui| {
+                                    ui.add_space(4.0);
+                                    self.tools_keyboard_section(ui, &mut select_kb);
+                                    ui.add_space(6.0);
+                                    self.tools_gamepad_section(ui, &mut select_gp);
+                                    ui.add_space(6.0);
+                                    self.tools_position_section(ui, ctx);
+                                },
+                            );
+                            self.tools_devices_open = devices_open;
+                        }
+                    });
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(tr!(
+                        "Changes are saved automatically. Overlays start off on launch; enabled overlays keep running in the tray.",
+                        "Изменения сохраняются автоматически. При запуске оверлеи выключены; включённые оверлеи продолжают работать в трее."
+                    ))
+                    .size(8.8)
+                    .color(FAINT),
+                );
+            });
+        if let Some(id) = select_kb {
+            self.cfg.keyboard_overlay_device = id;
+            self.mark_dirty();
+        }
+        if let Some(id) = select_gp {
+            self.cfg.gamepad_overlay_device = id;
+            self.mark_dirty();
+        }
+        if (close || modal.should_close()) && self.tools_open {
+            self.close_tools();
+        }
+    }
+
+    fn tools_key_picker(&mut self, ui: &mut Ui) {
+        let layout_name = if self.cfg.keyboard_overlay_layout == "full" {
+            "full"
+        } else {
+            "tkl"
+        };
+        theme::card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    let chosen = self.cfg.keyboard_overlay_keys.len();
+                    let summary = if chosen == 0 {
+                        tr!(
+                            "All keys are shown. Click a key to show only chosen keys.",
+                            "Показаны все клавиши. Нажмите на клавишу, чтобы оставить только выбранные."
+                        )
+                        .to_owned()
+                    } else {
+                        tr_fmt!(
+                            "Chosen keys: {}. Click keys to add or remove them.",
+                            "Выбрано клавиш: {}. Нажимайте на клавиши, чтобы добавить или убрать их.",
+                            chosen
+                        )
+                    };
                     ui.label(
-                        RichText::new("Segoe UI Semibold")
-                            .size(10.0)
+                        RichText::new(tr!("Pick keys", "Выбор клавиш"))
+                            .size(11.5)
                             .color(TEXT)
                             .family(theme::semibold_family()),
                     );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new("11.5 px · titles").size(8.0).color(FAINT));
-                    });
+                    ui.label(RichText::new(summary).size(9.0).color(MUTED));
                 });
-                ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let selected = if layout_name == "full" { 1 } else { 0 };
+                    if let Some(index) = theme::segmented(
+                        ui,
+                        "picker_kb_layout",
+                        &["TKL", tr!("Full", "Полная")],
+                        selected,
+                    ) {
+                        let next = if index == 1 { "full" } else { "tkl" };
+                        if self.cfg.keyboard_overlay_layout != next {
+                            self.cfg.keyboard_overlay_layout = next.to_owned();
+                            self.mark_dirty();
+                        }
+                    }
                     ui.label(
-                        RichText::new("Consolas")
-                            .size(10.0)
-                            .color(TEXT)
-                            .family(FontFamily::Monospace),
+                        RichText::new(tr!("Layout", "Раскладка"))
+                            .size(9.0)
+                            .color(MUTED),
                     );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new("10 px · numbers").size(8.0).color(FAINT));
-                    });
                 });
             });
-        if close {
-            self.tokens_open = false;
+            ui.add_space(8.0);
+
+            let picker_size = keyboard_overlay::picker_size(layout_name, ui.available_width());
+            let (rect, _) = ui.allocate_exact_size(picker_size, Sense::hover());
+            let mut hovered = None;
+            let mut clicked = None;
+            for (id, key_rect) in keyboard_overlay::picker_rects(rect, layout_name) {
+                let response = ui.interact(
+                    key_rect,
+                    ui.id().with(("fod_key_picker_key", id)),
+                    Sense::click(),
+                );
+                if response.hovered() {
+                    hovered = Some(id);
+                }
+                if response.clicked() {
+                    clicked = Some(id);
+                }
+            }
+            if let Some(id) = clicked {
+                if self.cfg.keyboard_overlay_keys.is_empty() {
+                    self.cfg.keyboard_overlay_keys.push(id);
+                } else if let Some(index) = self
+                    .cfg
+                    .keyboard_overlay_keys
+                    .iter()
+                    .position(|key| *key == id)
+                {
+                    self.cfg.keyboard_overlay_keys.remove(index);
+                } else {
+                    self.cfg.keyboard_overlay_keys.push(id);
+                    self.cfg.keyboard_overlay_keys.sort_unstable();
+                }
+                self.mark_dirty();
+            }
+            keyboard_overlay::paint_picker(
+                ui.painter(),
+                rect,
+                layout_name,
+                &self.cfg.keyboard_overlay_keys,
+                hovered,
+            );
+            if hovered.is_some() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+
+            let visible_ids = keyboard_overlay::keys(layout_name);
+            let hidden = self
+                .cfg
+                .keyboard_overlay_keys
+                .iter()
+                .filter(|id| !visible_ids.iter().any(|key| key.id == **id))
+                .count();
+            if hidden > 0 {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(tr_fmt!(
+                        "{} chosen key(s) are only on the Full layout — switch to Full to edit them.",
+                        "Выбранных клавиш вне этой раскладки: {}. Переключитесь на «Полная», чтобы изменить их.",
+                        hidden
+                    ))
+                    .size(8.4)
+                    .color(theme::YELLOW),
+                );
+            }
+
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let all_keys = self.cfg.keyboard_overlay_keys.is_empty();
+                if ui
+                    .add_sized(
+                        Vec2::new(130.0, 30.0),
+                        Button::new(
+                            RichText::new(tr!("All keys", "Все клавиши"))
+                                .size(10.5)
+                                .color(if all_keys { FAINT } else { TEXT }),
+                        )
+                        .fill(CARD2)
+                        .stroke(Stroke::new(1.0, BORDER)),
+                    )
+                    .clicked()
+                    && !all_keys
+                {
+                    self.cfg.keyboard_overlay_keys.clear();
+                    self.mark_dirty();
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let done = Button::new(
+                        RichText::new(tr!("Done", "Готово"))
+                            .size(10.5)
+                            .color(Color32::WHITE)
+                            .family(theme::semibold_family()),
+                    )
+                    .fill(theme::accent())
+                    .stroke(Stroke::NONE);
+                    if ui.add_sized(Vec2::new(130.0, 30.0), done).clicked() {
+                        self.tools_picker_open = false;
+                    }
+                });
+            });
+        });
+    }
+
+    fn tools_keyboard_section(&mut self, ui: &mut Ui, select_kb: &mut Option<String>) {
+        let mut open = self.tools_keyboard_open;
+        theme::section_state(
+            ui,
+            tr!("Keyboard", "Клавиатура"),
+            &mut open,
+            |ui| {
+                ui.add_space(2.0);
+                self.tools_keyboard_content(ui, select_kb);
+            },
+        );
+        self.tools_keyboard_open = open;
+    }
+
+    fn tools_keyboard_content(&mut self, ui: &mut Ui, select_kb: &mut Option<String>) {
+        ui.label(
+            RichText::new(tr!(
+                "Live key presses with optional hold time",
+                "Живые нажатия клавиш с замером времени удержания"
+            ))
+            .size(8.6)
+            .color(FAINT),
+        );
+        ui.add_space(6.0);
+
+        let mut overlay = self.cfg.keyboard_overlay;
+        if theme::toggle_tile(
+            ui,
+            tr!("Keyboard overlay", "Оверлей клавиатуры"),
+            &mut overlay,
+            theme::accent(),
+        ) {
+            self.cfg.keyboard_overlay = overlay;
+            self.mark_dirty();
+        }
+        ui.add_space(6.0);
+
+        ui.horizontal(|ui| {
+            let mut show_ms = self.cfg.keyboard_overlay_show_ms;
+            if theme::switch_color(ui, &mut show_ms, theme::accent()) {
+                self.cfg.keyboard_overlay_show_ms = show_ms;
+                self.mark_dirty();
+            }
+            ui.label(
+                RichText::new(tr!("Hold time (ms)", "Время удержания (мс)"))
+                    .size(9.5)
+                    .color(if show_ms { TEXT } else { MUTED }),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let selected = if self.cfg.keyboard_overlay_layout == "full" {
+                    1
+                } else {
+                    0
+                };
+                if let Some(index) = theme::segmented(
+                    ui,
+                    "tools_kb_layout",
+                    &["TKL", tr!("Full", "Полная")],
+                    selected,
+                ) {
+                    let layout = if index == 1 { "full" } else { "tkl" };
+                    if self.cfg.keyboard_overlay_layout != layout {
+                        self.cfg.keyboard_overlay_layout = layout.to_owned();
+                        self.mark_dirty();
+                    }
+                }
+                ui.label(
+                    RichText::new(tr!("Layout", "Раскладка"))
+                        .size(9.0)
+                        .color(MUTED),
+                );
+            });
+        });
+        ui.add_space(4.0);
+        let key_count = keyboard_overlay::keys(&self.cfg.keyboard_overlay_layout).len();
+        let selected_keys = self.cfg.keyboard_overlay_keys.len();
+        let keys_summary = if selected_keys == 0 {
+            tr_fmt!("All keys ({})", "Все клавиши ({})", key_count)
+        } else {
+            tr_fmt!(
+                "Only chosen keys: {}",
+                "Только выбранные клавиши: {}",
+                selected_keys
+            )
+        };
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new(tr!("Keys on overlay", "Клавиши на оверлее"))
+                        .size(9.5)
+                        .color(TEXT),
+                );
+                ui.label(RichText::new(keys_summary).size(8.4).color(MUTED));
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .add_sized(
+                        Vec2::new(126.0, 26.0),
+                        Button::new(
+                            RichText::new(tr!("Choose keys…", "Выбрать клавиши…"))
+                                .size(9.2)
+                                .color(TEXT),
+                        )
+                        .fill(CARD2)
+                        .stroke(Stroke::new(1.0, BORDER)),
+                    )
+                    .clicked()
+                {
+                    self.tools_picker_open = true;
+                }
+            });
+        });
+        ui.add_space(2.0);
+
+        let mut pct = (self.cfg.keyboard_overlay_scale * 100.0).round() as i32;
+        if theme::stepper_slider_row(
+            ui,
+            "tools_kb_size",
+            tr!("Size", "Размер"),
+            &mut pct,
+            60,
+            200,
+            5,
+            "%",
+            theme::accent(),
+        ) {
+            self.cfg.keyboard_overlay_scale =
+                (pct as f32 / 100.0).clamp(TOOLS_OVERLAY_SCALE_MIN, TOOLS_OVERLAY_SCALE_MAX);
+            self.mark_dirty();
+        }
+        let mut opacity = self.cfg.keyboard_overlay_opacity;
+        if theme::slider_row(
+            ui,
+            "tools_kb_opacity",
+            tr!("Background opacity", "Прозрачность фона"),
+            &mut opacity,
+            0,
+            100,
+            "%",
+            theme::accent(),
+        ) {
+            self.cfg.keyboard_overlay_opacity = opacity;
+            self.mark_dirty();
+        }
+        ui.label(
+            RichText::new(tr!(
+                "0% — no background: keys and legends remain",
+                "0% — без фона: остаются клавиши и подписи"
+            ))
+            .size(8.2)
+            .color(FAINT),
+        );
+
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new(tr!("Device", "Устройство"))
+                .size(9.0)
+                .color(MUTED),
+        );
+        ui.add_space(2.0);
+        let selected_id = self.cfg.keyboard_overlay_device.clone();
+        let selected_label = if selected_id.trim().is_empty() {
+            tr!(
+                "All physical keyboards (auto)",
+                "Все физические клавиатуры (авто)"
+            )
+            .to_owned()
+        } else if let Some(device) = self
+            .tools_snapshot
+            .keyboards
+            .iter()
+            .find(|device| device.id == selected_id)
+        {
+            if device.is_virtual {
+                format!("{} ({})", device.label, tr!("virtual", "виртуальная"))
+            } else {
+                device.label.clone()
+            }
+        } else {
+            tr!(
+                "Selected keyboard — not connected",
+                "Выбранная клавиатура — не подключена"
+            )
+            .to_owned()
+        };
+        egui::ComboBox::from_id_salt("tools_kb_device")
+            .selected_text(selected_label)
+            .width(ui.available_width())
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(
+                        selected_id.trim().is_empty(),
+                        tr!(
+                            "All physical keyboards (auto)",
+                            "Все физические клавиатуры (авто)"
+                        ),
+                    )
+                    .clicked()
+                {
+                    *select_kb = Some(String::new());
+                }
+                for virtual_pass in [false, true] {
+                    let mut header = false;
+                    for device in &self.tools_snapshot.keyboards {
+                        if device.is_virtual != virtual_pass {
+                            continue;
+                        }
+                        if virtual_pass && !header {
+                            header = true;
+                            ui.separator();
+                            ui.label(
+                                RichText::new(tr!("Virtual keyboards", "Виртуальные клавиатуры"))
+                                    .size(8.5)
+                                    .color(FAINT),
+                            );
+                        }
+                        let label = if device.is_virtual {
+                            format!("{} ({})", device.label, tr!("virtual", "виртуальная"))
+                        } else {
+                            device.label.clone()
+                        };
+                        if ui
+                            .selectable_label(selected_id == device.id, label)
+                            .clicked()
+                        {
+                            *select_kb = Some(device.id.clone());
+                        }
+                    }
+                }
+            });
+
+        ui.add_space(6.0);
+        let physical = self
+            .tools_snapshot
+            .keyboards
+            .iter()
+            .filter(|device| !device.is_virtual)
+            .count();
+        let error = self.tools_snapshot.error.clone();
+        let selected_found = !selected_id.trim().is_empty()
+            && self
+                .tools_snapshot
+                .keyboards
+                .iter()
+                .any(|device| device.id == selected_id);
+        let selected_short = self
+            .tools_snapshot
+            .keyboards
+            .iter()
+            .find(|device| device.id == selected_id)
+            .map(|device| device.label.clone());
+        let (dot, status) = if let Some(error) = error {
+            (
+                RED,
+                tr_fmt!(
+                    "Input monitor error: {error}",
+                    "Ошибка монитора ввода: {error}"
+                ),
+            )
+        } else if self.tools_input.is_none() {
+            (
+                theme::YELLOW,
+                tr!("Input monitor is starting…", "Монитор ввода запускается…").to_owned(),
+            )
+        } else if selected_id.trim().is_empty() {
+            (
+                GREEN,
+                tr_fmt!(
+                    "Listening: all physical keyboards · {physical} found",
+                    "Активно: все физические клавиатуры · найдено: {physical}"
+                ),
+            )
+        } else if selected_found {
+            (
+                GREEN,
+                tr_fmt!(
+                    "Listening: {}",
+                    "Активно: {}",
+                    selected_short.unwrap_or_default()
+                ),
+            )
+        } else {
+            (
+                theme::YELLOW,
+                tr!(
+                    "Waiting for the selected keyboard…",
+                    "Ожидание выбранной клавиатуры…"
+                )
+                .to_owned(),
+            )
+        };
+        tools_status_row(ui, dot, &status);
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(tr!(
+                "Keys highlight the moment they are pressed. With hold time on, the key shows key-down → key-up in milliseconds and keeps the final value for about a second after release.",
+                "Клавиши подсвечиваются сразу при нажатии. Когда время удержания включено, на клавише показываются миллисекунды от нажатия до отпускания, а итоговое значение остаётся около секунды после отпускания."
+            ))
+            .size(9.0)
+            .color(MUTED),
+        );
+    }
+
+    fn tools_gamepad_section(&mut self, ui: &mut Ui, select_gp: &mut Option<String>) {
+        let mut open = self.tools_gamepad_open;
+        theme::section_state(ui, tr!("Gamepad", "Геймпад"), &mut open, |ui| {
+            ui.add_space(2.0);
+            self.tools_gamepad_content(ui, select_gp);
+        });
+        self.tools_gamepad_open = open;
+    }
+
+    fn tools_gamepad_content(&mut self, ui: &mut Ui, select_gp: &mut Option<String>) {
+        ui.label(
+            RichText::new(tr!(
+                "Xbox and PlayStation controllers, detected automatically",
+                "Контроллеры Xbox и PlayStation с автоопределением"
+            ))
+            .size(8.6)
+            .color(FAINT),
+        );
+        ui.add_space(6.0);
+
+        let mut overlay = self.cfg.gamepad_overlay;
+        if theme::toggle_tile(
+            ui,
+            tr!("Gamepad overlay", "Оверлей геймпада"),
+            &mut overlay,
+            theme::accent(),
+        ) {
+            self.cfg.gamepad_overlay = overlay;
+            self.mark_dirty();
+        }
+        ui.add_space(6.0);
+
+        let mut pct = (self.cfg.gamepad_overlay_scale * 100.0).round() as i32;
+        if theme::stepper_slider_row(
+            ui,
+            "tools_gp_size",
+            tr!("Size", "Размер"),
+            &mut pct,
+            60,
+            200,
+            5,
+            "%",
+            theme::accent(),
+        ) {
+            self.cfg.gamepad_overlay_scale =
+                (pct as f32 / 100.0).clamp(TOOLS_OVERLAY_SCALE_MIN, TOOLS_OVERLAY_SCALE_MAX);
+            self.mark_dirty();
+        }
+        let mut opacity = self.cfg.gamepad_overlay_opacity;
+        if theme::slider_row(
+            ui,
+            "tools_gp_opacity",
+            tr!("Background opacity", "Прозрачность фона"),
+            &mut opacity,
+            0,
+            100,
+            "%",
+            theme::accent(),
+        ) {
+            self.cfg.gamepad_overlay_opacity = opacity;
+            self.mark_dirty();
+        }
+        ui.label(
+            RichText::new(tr!(
+                "0% — no background: the controller and labels remain",
+                "0% — без фона: остаются контроллер и подписи"
+            ))
+            .size(8.2)
+            .color(FAINT),
+        );
+
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new(tr!("Controller", "Контроллер"))
+                .size(9.0)
+                .color(MUTED),
+        );
+        ui.add_space(2.0);
+        let selected_id = self.cfg.gamepad_overlay_device.clone();
+        let waiting_model = tools_input::model_from_device_id(&selected_id)
+            .unwrap_or(tools_input::GamepadModel::Xbox);
+        let selected_label = if selected_id.trim().is_empty() {
+            match self.tools_snapshot.auto_gamepad() {
+                Some(device) => tr_fmt!(
+                    "Auto — {} · {}",
+                    "Авто — {} · {}",
+                    device.model.title(),
+                    device.name
+                ),
+                None => tr!(
+                    "Auto — first connected controller",
+                    "Авто — первый подключённый контроллер"
+                )
+                .to_owned(),
+            }
+        } else if let Some(device) = self
+            .tools_snapshot
+            .gamepads
+            .iter()
+            .find(|device| device.id == selected_id)
+        {
+            format!("{} · {}", device.model.title(), device.name)
+        } else {
+            tr_fmt!(
+                "Selected — not connected ({})",
+                "Выбрано — не подключено ({})",
+                waiting_model.title()
+            )
+        };
+        egui::ComboBox::from_id_salt("tools_gp_device")
+            .selected_text(selected_label)
+            .width(ui.available_width())
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(
+                        selected_id.trim().is_empty(),
+                        tr!(
+                            "Auto — first connected controller",
+                            "Авто — первый подключённый контроллер"
+                        ),
+                    )
+                    .clicked()
+                {
+                    *select_gp = Some(String::new());
+                }
+                for virtual_pass in [false, true] {
+                    let mut header = false;
+                    for device in &self.tools_snapshot.gamepads {
+                        if device.is_virtual != virtual_pass {
+                            continue;
+                        }
+                        if virtual_pass && !header {
+                            header = true;
+                            ui.separator();
+                            ui.label(
+                                RichText::new(tr!("Virtual gamepads", "Виртуальные геймпады"))
+                                    .size(8.5)
+                                    .color(FAINT),
+                            );
+                        }
+                        let label = if device.is_virtual {
+                            format!(
+                                "{} · {} ({})",
+                                device.model.title(),
+                                device.name,
+                                tr!("virtual", "виртуальный")
+                            )
+                        } else {
+                            format!(
+                                "{} · {} · {}",
+                                device.model.title(),
+                                device.name,
+                                device.detail
+                            )
+                        };
+                        if ui
+                            .selectable_label(selected_id == device.id, label)
+                            .clicked()
+                        {
+                            *select_gp = Some(device.id.clone());
+                        }
+                    }
+                }
+            });
+
+        ui.add_space(6.0);
+        let error = self.tools_snapshot.error.clone();
+        let resolved = self.tools_snapshot.resolve_gamepad(&selected_id);
+        let (dot, status) = if let Some(error) = error {
+            (
+                RED,
+                tr_fmt!(
+                    "Input monitor error: {error}",
+                    "Ошибка монитора ввода: {error}"
+                ),
+            )
+        } else if self.tools_input.is_none() {
+            (
+                theme::YELLOW,
+                tr!("Input monitor is starting…", "Монитор ввода запускается…").to_owned(),
+            )
+        } else if let (Some(device), Some(_)) = (resolved.device, resolved.state) {
+            (
+                GREEN,
+                tr_fmt!(
+                    "Connected: {} · {}",
+                    "Подключён: {} · {}",
+                    device.name,
+                    device.detail
+                ),
+            )
+        } else if let Some(device) = resolved.device {
+            (
+                theme::YELLOW,
+                tr_fmt!(
+                    "Detected: {} — waiting for input",
+                    "Обнаружен: {} — ожидание ввода",
+                    device.name
+                ),
+            )
+        } else if !selected_id.trim().is_empty() {
+            (
+                theme::YELLOW,
+                tr!(
+                    "Selected controller is not connected — waiting",
+                    "Выбранный контроллер не подключён — ожидание"
+                )
+                .to_owned(),
+            )
+        } else {
+            (
+                theme::YELLOW,
+                tr!(
+                    "No controller detected — waiting",
+                    "Контроллер не найден — ожидание"
+                )
+                .to_owned(),
+            )
+        };
+        tools_status_row(ui, dot, &status);
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(tr!(
+                "Auto picks the first physical Xbox or PlayStation controller. Virtual gamepads are listed separately and never selected automatically. Xbox Guide and Share are not reported by XInput and stay dim.",
+                "Авто выбирает первый физический контроллер Xbox или PlayStation. Виртуальные геймпады перечислены отдельно и никогда не выбираются автоматически. Кнопки Guide и Share у Xbox не передаются через XInput и остаются неактивными."
+            ))
+            .size(9.0)
+            .color(MUTED),
+        );
+        ui.add_space(8.0);
+        self.tools_gamepad_customization_section(ui);
+    }
+
+    fn tools_gamepad_customization_section(&mut self, ui: &mut Ui) {
+        let mut open = self.tools_gamepad_custom_open;
+        theme::section_state(
+            ui,
+            tr!("Customization", "Кастомизация"),
+            &mut open,
+            |ui| {
+                ui.add_space(2.0);
+                self.tools_gamepad_customization_content(ui);
+            },
+        );
+        self.tools_gamepad_custom_open = open;
+    }
+
+    fn tools_gamepad_customization_content(&mut self, ui: &mut Ui) {
+        let mut changed = false;
+        ui.label(
+            RichText::new(tr!(
+                "Colors and stick response apply to every controller model; standard values keep the current look.",
+                "Цвета и отклик стиков применяются ко всем моделям контроллеров; стандартные значения сохраняют текущий вид."
+            ))
+            .size(8.4)
+            .color(FAINT),
+        );
+        ui.add_space(5.0);
+
+        ui.label(
+            RichText::new(tr!("Face buttons", "Кнопки действий"))
+                .size(9.5)
+                .color(TEXT)
+                .family(theme::semibold_family()),
+        );
+        ui.label(
+            RichText::new("Xbox: Y · X · B · A   ·   PlayStation: △ · □ · ○ · ✕")
+                .size(8.2)
+                .color(FAINT),
+        );
+        ui.add_space(2.0);
+
+        let mut face_y = self.cfg.gamepad_overlay_face_y.clone();
+        changed |= Self::face_tint_row(
+            ui,
+            "gp_face_y",
+            "Y / △",
+            &mut face_y,
+            Color32::from_rgb(0xf2, 0xc8, 0x4b),
+        );
+        self.cfg.gamepad_overlay_face_y = face_y;
+
+        let mut face_x = self.cfg.gamepad_overlay_face_x.clone();
+        changed |= Self::face_tint_row(
+            ui,
+            "gp_face_x",
+            "X / □",
+            &mut face_x,
+            Color32::from_rgb(0x66, 0xa9, 0xff),
+        );
+        self.cfg.gamepad_overlay_face_x = face_x;
+
+        let mut face_b = self.cfg.gamepad_overlay_face_b.clone();
+        changed |= Self::face_tint_row(
+            ui,
+            "gp_face_b",
+            "B / ○",
+            &mut face_b,
+            Color32::from_rgb(0xf0, 0x67, 0x77),
+        );
+        self.cfg.gamepad_overlay_face_b = face_b;
+
+        let mut face_a = self.cfg.gamepad_overlay_face_a.clone();
+        changed |= Self::face_tint_row(
+            ui,
+            "gp_face_a",
+            "A / ✕",
+            &mut face_a,
+            Color32::from_rgb(0x66, 0xc9, 0x6f),
+        );
+        self.cfg.gamepad_overlay_face_a = face_a;
+
+        ui.add_space(7.0);
+        ui.label(
+            RichText::new(tr!("Controller colors", "Цвета геймпада"))
+                .size(9.5)
+                .color(TEXT)
+                .family(theme::semibold_family()),
+        );
+        ui.label(
+            RichText::new(tr!(
+                "Each part can use its own color; Reset returns one part to the stock color.",
+                "Каждой части можно задать свой цвет; «Сброс» возвращает стандартный цвет этой части."
+            ))
+            .size(8.2)
+            .color(FAINT),
+        );
+        ui.add_space(2.0);
+
+        let mut body_color = self.cfg.gamepad_overlay_body_color.clone();
+        changed |= Self::custom_color_row(
+            ui,
+            tr!("Body", "Корпус"),
+            &mut body_color,
+            Color32::from_rgb(0x2b, 0x31, 0x3a),
+            tr!("Body color", "Цвет корпуса"),
+        );
+        self.cfg.gamepad_overlay_body_color = body_color;
+
+        let mut contour_color = self.cfg.gamepad_overlay_contour_color.clone();
+        changed |= Self::custom_color_row(
+            ui,
+            tr!("Contour", "Контур"),
+            &mut contour_color,
+            Color32::from_rgb(0x5c, 0x66, 0x75),
+            tr!("Contour color", "Цвет контура"),
+        );
+        self.cfg.gamepad_overlay_contour_color = contour_color;
+
+        let mut bumper_color = self.cfg.gamepad_overlay_bumper_color.clone();
+        changed |= Self::custom_color_row(
+            ui,
+            tr!("Bumpers", "Бамперы"),
+            &mut bumper_color,
+            Color32::from_rgb(0x45, 0x4e, 0x5b),
+            tr!("Bumper color", "Цвет бамперов"),
+        );
+        self.cfg.gamepad_overlay_bumper_color = bumper_color;
+
+        let mut trigger_color = self.cfg.gamepad_overlay_trigger_color.clone();
+        changed |= Self::custom_color_row(
+            ui,
+            tr!("Triggers", "Триггеры"),
+            &mut trigger_color,
+            Color32::from_rgb(0x5e, 0xd1, 0x8b),
+            tr!("Trigger color", "Цвет триггеров"),
+        );
+        self.cfg.gamepad_overlay_trigger_color = trigger_color;
+
+        let mut stick_color = self.cfg.gamepad_overlay_stick_color.clone();
+        changed |= Self::custom_color_row(
+            ui,
+            tr!("Sticks", "Стики"),
+            &mut stick_color,
+            Color32::from_rgb(0x35, 0x3c, 0x47),
+            tr!("Stick color", "Цвет стиков"),
+        );
+        self.cfg.gamepad_overlay_stick_color = stick_color;
+
+        let mut dpad_color = self.cfg.gamepad_overlay_dpad_color.clone();
+        changed |= Self::custom_color_row(
+            ui,
+            tr!("D-pad", "Крестовина"),
+            &mut dpad_color,
+            Color32::from_rgb(0x3b, 0x42, 0x4e),
+            tr!("D-pad color", "Цвет крестовины"),
+        );
+        self.cfg.gamepad_overlay_dpad_color = dpad_color;
+
+        ui.add_space(7.0);
+        let mut body_opacity = self.cfg.gamepad_overlay_body_opacity;
+        if theme::slider_row(
+            ui,
+            "tools_gp_body_opacity",
+            tr!("Body opacity", "Непрозрачность"),
+            &mut body_opacity,
+            0,
+            100,
+            "%",
+            theme::accent(),
+        ) {
+            self.cfg.gamepad_overlay_body_opacity = body_opacity;
+            changed = true;
+        }
+        ui.label(
+            RichText::new(tr!(
+                "Body opacity: 100% is the current look; lower fades only the shell and core. Controls stay fully visible at any value. At 0% only the contour and controls remain.",
+                "Непрозрачность корпуса: 100% — как сейчас; ниже плавно растворяются только корпус и ядро. Кнопки и стики остаются полностью видимыми при любом значении. При 0% остаются только контур и элементы управления."
+            ))
+            .size(8.2)
+            .color(FAINT),
+        );
+
+        ui.add_space(4.0);
+        let mut stick_x = self.cfg.gamepad_overlay_stick_x;
+        if theme::stepper_slider_row(
+            ui,
+            "tools_gp_stick_x",
+            tr!("Sticks X", "Стики по X"),
+            &mut stick_x,
+            0,
+            200,
+            5,
+            "%",
+            theme::accent(),
+        ) {
+            self.cfg.gamepad_overlay_stick_x = stick_x;
+            changed = true;
+        }
+        let mut stick_y = self.cfg.gamepad_overlay_stick_y;
+        if theme::stepper_slider_row(
+            ui,
+            "tools_gp_stick_y",
+            tr!("Sticks Y", "Стики по Y"),
+            &mut stick_y,
+            0,
+            200,
+            5,
+            "%",
+            theme::accent(),
+        ) {
+            self.cfg.gamepad_overlay_stick_y = stick_y;
+            changed = true;
+        }
+        ui.label(
+            RichText::new(tr!(
+                "Stick travel from the centre: 100% matches the current deflection, lower moves the marker closer to the centre, higher moves it further. Applies to both sticks.",
+                "Отклонение стиков от центра: 100% — как сейчас, меньше — ближе к центру, больше — дальше. Действует на оба стика."
+            ))
+            .size(8.2)
+            .color(FAINT),
+        );
+
+        ui.add_space(8.0);
+        let enabled = !self.cfg.gamepad_customization_is_default();
+        let reset = Button::new(
+            RichText::new(tr!("Reset customization", "Сбросить кастомизацию"))
+                .size(10.0)
+                .color(if enabled { TEXT } else { FAINT }),
+        )
+        .fill(CARD2)
+        .stroke(Stroke::new(1.0, BORDER))
+        .min_size(Vec2::new(ui.available_width(), 28.0));
+        if ui.add_enabled(enabled, reset).clicked() && self.cfg.reset_gamepad_customization() {
+            changed = true;
+        }
+
+        if changed {
+            self.mark_dirty();
+        }
+    }
+
+    fn face_tint_row(
+        ui: &mut Ui,
+        id: &str,
+        label: &str,
+        value: &mut String,
+        fallback: Color32,
+    ) -> bool {
+        let mut changed = false;
+        let trimmed = value.trim();
+        let mut mode = if trimmed.is_empty() {
+            0
+        } else if trimmed.eq_ignore_ascii_case("none") {
+            1
+        } else {
+            2
+        };
+        ui.horizontal(|ui| {
+            ui.add_sized(
+                Vec2::new(46.0, 24.0),
+                Label::new(RichText::new(label).size(9.5).color(TEXT)),
+            );
+            if let Some(index) = theme::segmented(
+                ui,
+                id,
+                &[
+                    tr!("Standard", "Стандарт"),
+                    tr!("No color", "Без цвета"),
+                    tr!("Custom", "Свой"),
+                ],
+                mode,
+            ) {
+                if index != mode {
+                    mode = index;
+                    *value = match mode {
+                        0 => String::new(),
+                        1 => "none".to_owned(),
+                        _ => gamepad_color_to_hex(fallback),
+                    };
+                    changed = true;
+                }
+            }
+            if mode == 2 {
+                let mut color = gamepad_parse_hex(value).unwrap_or(fallback);
+                if theme::color_dot_titled(ui, &mut color, 20.0, tr!("Button color", "Цвет кнопки"))
+                {
+                    *value = gamepad_color_to_hex(color);
+                    changed = true;
+                }
+            }
+        });
+        changed
+    }
+
+    fn custom_color_row(
+        ui: &mut Ui,
+        label: &str,
+        value: &mut String,
+        fallback: Color32,
+        picker_title: &str,
+    ) -> bool {
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(label).size(9.5).color(TEXT));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let mut color = gamepad_parse_hex(value).unwrap_or(fallback);
+                let had_custom = !value.trim().is_empty();
+                if theme::color_dot_titled(ui, &mut color, 22.0, picker_title) {
+                    *value = gamepad_color_to_hex(color);
+                    changed = true;
+                }
+                if had_custom {
+                    let reset =
+                        Button::new(RichText::new(tr!("Reset", "Сброс")).size(8.4).color(MUTED))
+                            .frame(false);
+                    if ui.add(reset).clicked() {
+                        value.clear();
+                        changed = true;
+                    }
+                }
+                let custom_now = !value.trim().is_empty();
+                let status = if custom_now {
+                    value.trim().to_uppercase()
+                } else {
+                    tr!("Standard", "Стандарт").to_owned()
+                };
+                ui.label(RichText::new(status).size(8.2).color(if custom_now {
+                    TEXT
+                } else {
+                    FAINT
+                }));
+            });
+        });
+        changed
+    }
+
+    fn tools_position_section(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let mut open = self.tools_position_open;
+        theme::section_state(ui, tr!("Position", "Позиция"), &mut open, |ui| {
+            ui.add_space(2.0);
+            self.tools_position_content(ui, ctx);
+        });
+        self.tools_position_open = open;
+    }
+
+    fn tools_position_content(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        ui.label(
+            RichText::new(tr!(
+                "Shared move mode for both overlays",
+                "Общий режим перемещения для обоих оверлеев"
+            ))
+            .size(8.6)
+            .color(FAINT),
+        );
+        ui.add_space(6.0);
+        ui.columns(2, |columns| {
+            let move_label = if self.tools_move_mode {
+                tr!("✓  Done", "✓  Готово")
+            } else {
+                tr!("Move overlays", "Переместить оверлеи")
+            };
+            let move_button = if self.tools_move_mode {
+                Button::new(
+                    RichText::new(move_label)
+                        .size(11.0)
+                        .color(Color32::WHITE)
+                        .family(theme::semibold_family()),
+                )
+                .fill(theme::accent())
+                .stroke(Stroke::NONE)
+            } else {
+                Button::new(RichText::new(move_label).size(11.0))
+                    .fill(CARD2)
+                    .stroke(Stroke::new(1.0, BORDER))
+            };
+            let width = columns[0].available_width();
+            if columns[0]
+                .add_sized(Vec2::new(width, 30.0), move_button)
+                .clicked()
+            {
+                self.tools_move_mode = !self.tools_move_mode;
+            }
+            let width = columns[1].available_width();
+            if columns[1]
+                .add_sized(
+                    Vec2::new(width, 30.0),
+                    Button::new(RichText::new(tr!("Reset positions", "Сброс позиций")).size(11.0))
+                        .fill(CARD2)
+                        .stroke(Stroke::new(1.0, BORDER)),
+                )
+                .clicked()
+            {
+                self.reset_tools_overlay_positions(ctx);
+            }
+        });
+        ui.add_space(5.0);
+        ui.label(
+            RichText::new(if self.tools_move_mode {
+                tr!(
+                    "Drag the overlays with the mouse. While moving they accept clicks; click Done or close this window to lock them again.",
+                    "Перетаскивайте оверлеи мышью. Пока идёт перемещение, они ловят клики; нажмите «Готово» или закройте это окно, чтобы снова закрепить их."
+                )
+            } else {
+                tr!(
+                    "Overlays are click-through and stay on top of the game. Use Move overlays to place them anywhere; Reset returns them to the bottom of the primary screen.",
+                    "Оверлеи не мешают кликам и остаются поверх игры. Нажмите «Переместить оверлеи», чтобы расположить их в любом месте; «Сброс позиций» вернёт их к нижнему краю основного экрана."
+                )
+            })
+            .size(9.0)
+            .color(if self.tools_move_mode {
+                theme::accent()
+            } else {
+                MUTED
+            }),
+        );
+    }
+
+    fn tools_overlays_visible(&self) -> bool {
+        self.cfg.keyboard_overlay || self.cfg.gamepad_overlay
+    }
+
+    fn tools_monitor_needed(&self) -> bool {
+        tools_monitor_needed_for(
+            self.cfg.keyboard_overlay,
+            self.cfg.gamepad_overlay,
+            self.tools_open,
+            self.tools_devices_open,
+            self.tray_hidden,
+        )
+    }
+
+    fn sync_tools_input(&mut self, ctx: &egui::Context) {
+        let needed = self.tools_monitor_needed() && !self.allow_close;
+        if needed {
+            if self.tools_input.is_none() {
+                let wake_ctx = ctx.clone();
+                let wake_viewport = Arc::clone(&self.tools_wake_viewport);
+                let monitor = InputMonitor::start(move || {
+                    if let Ok(slot) = wake_viewport.lock() {
+                        if let Some(viewport_id) = *slot {
+                            // The main window cannot paint (tray/minimized) and
+                            // its repaint requests are throttled by eframe; wake
+                            // the visible overlay window pacing the frames.
+                            wake_ctx.request_repaint_of(viewport_id);
+                            return;
+                        }
+                    }
+                    wake_ctx.request_repaint();
+                });
+                monitor.set_keyboard_selection(&self.cfg.keyboard_overlay_device);
+                self.tools_input = Some(monitor);
+            } else if let Some(monitor) = &self.tools_input {
+                monitor.set_keyboard_selection(&self.cfg.keyboard_overlay_device);
+            }
+            if let Some(monitor) = &self.tools_input {
+                self.tools_snapshot = monitor.snapshot();
+            }
+        } else if let Some(mut monitor) = self.tools_input.take() {
+            monitor.stop();
+            self.tools_snapshot = MonitorSnapshot::default();
+        }
+    }
+
+    fn reset_tools_overlay_positions(&mut self, ctx: &egui::Context) {
+        self.cfg.keyboard_overlay_x = None;
+        self.cfg.keyboard_overlay_y = None;
+        self.cfg.gamepad_overlay_x = None;
+        self.cfg.gamepad_overlay_y = None;
+        if self.cfg.keyboard_overlay {
+            let size = keyboard_overlay::overlay_size(
+                &self.cfg.keyboard_overlay_layout,
+                &self.cfg.keyboard_overlay_keys,
+                self.cfg
+                    .keyboard_overlay_scale
+                    .clamp(TOOLS_OVERLAY_SCALE_MIN, TOOLS_OVERLAY_SCALE_MAX),
+            );
+            let pos = default_tools_overlay_pos(ToolOverlayKind::Keyboard, size);
+            self.keyboard_overlay_pos = Some(pos);
+            self.keyboard_overlay_position_frames = 5;
+            ctx.send_viewport_cmd_to(
+                keyboard_overlay_viewport_id(),
+                ViewportCommand::OuterPosition(pos),
+            );
+        } else {
+            self.keyboard_overlay_pos = None;
+        }
+        if self.cfg.gamepad_overlay {
+            let size = gamepad_overlay::overlay_size(
+                self.cfg
+                    .gamepad_overlay_scale
+                    .clamp(TOOLS_OVERLAY_SCALE_MIN, TOOLS_OVERLAY_SCALE_MAX),
+            );
+            let pos = default_tools_overlay_pos(ToolOverlayKind::Gamepad, size);
+            self.gamepad_overlay_pos = Some(pos);
+            self.gamepad_overlay_position_frames = 5;
+            ctx.send_viewport_cmd_to(
+                gamepad_overlay_viewport_id(),
+                ViewportCommand::OuterPosition(pos),
+            );
+        } else {
+            self.gamepad_overlay_pos = None;
+        }
+        self.mark_dirty();
+    }
+
+    fn show_tools_overlays(&mut self, ctx: &egui::Context) {
+        self.show_keyboard_overlay(ctx);
+        self.show_gamepad_overlay(ctx);
+    }
+
+    fn show_keyboard_overlay(&mut self, ctx: &egui::Context) {
+        if !self.cfg.keyboard_overlay {
+            self.keyboard_overlay_shown_last = false;
+            self.keyboard_overlay_position_frames = 0;
+            self.keyboard_overlay_pos = None;
+            return;
+        }
+        let scale = self
+            .cfg
+            .keyboard_overlay_scale
+            .clamp(TOOLS_OVERLAY_SCALE_MIN, TOOLS_OVERLAY_SCALE_MAX);
+        let size = keyboard_overlay::overlay_size(
+            &self.cfg.keyboard_overlay_layout,
+            &self.cfg.keyboard_overlay_keys,
+            scale,
+        );
+        let default_pos = default_tools_overlay_pos(ToolOverlayKind::Keyboard, size);
+        let configured = self
+            .cfg
+            .keyboard_overlay_x
+            .zip(self.cfg.keyboard_overlay_y)
+            .map(|(x, y)| egui::pos2(x as f32, y as f32));
+        let just_shown = !self.keyboard_overlay_shown_last;
+        if just_shown {
+            self.keyboard_overlay_pos = configured.or(Some(default_pos));
+            self.keyboard_overlay_position_frames = 5;
+        } else if configured.is_none() && self.keyboard_overlay_position_frames == 0 {
+            let needs_anchor = self
+                .keyboard_overlay_pos
+                .map(|pos| (pos - default_pos).length() > 0.5)
+                .unwrap_or(true);
+            if needs_anchor {
+                self.keyboard_overlay_pos = Some(default_pos);
+                self.keyboard_overlay_position_frames = 4;
+            }
+        } else if let Some(pos) = configured {
+            if self.keyboard_overlay_pos.is_none() {
+                self.keyboard_overlay_pos = Some(pos);
+                self.keyboard_overlay_position_frames = 4;
+            }
+        }
+        let desired = self.keyboard_overlay_pos.unwrap_or(default_pos);
+        let builder = ViewportBuilder::default()
+            .with_title(format!("{APP_NAME} Keyboard"))
+            .with_decorations(false)
+            .with_resizable(false)
+            .with_transparent(true)
+            .with_always_on_top()
+            .with_taskbar(false)
+            .with_mouse_passthrough(!self.tools_move_mode)
+            .with_position(desired)
+            .with_inner_size(size);
+        ctx.show_viewport_immediate(keyboard_overlay_viewport_id(), builder, |ui, _class| {
+            self.keyboard_overlay_ui(ui);
+        });
+        if just_shown {
+            sysinfo_win::strip_overlay_window_frames();
+        }
+        self.keyboard_overlay_shown_last = true;
+    }
+
+    fn keyboard_overlay_ui(&mut self, ui: &mut Ui) {
+        if ui.ctx().input(|input| input.viewport().close_requested()) {
+            self.cfg.keyboard_overlay = false;
+            self.keyboard_overlay_shown_last = false;
+            self.mark_dirty();
+            return;
+        }
+        self.track_tools_overlay_position(ui, ToolOverlayKind::Keyboard);
+        let rect = ui.max_rect();
+        if self.tools_move_mode {
+            let drag = ui.interact(
+                rect,
+                ui.id().with("fod_keyboard_overlay_drag"),
+                Sense::click_and_drag(),
+            );
+            if drag.drag_started() {
+                ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+            }
+            if drag.hovered() || drag.dragged() {
+                ui.ctx().set_cursor_icon(if drag.dragged() {
+                    egui::CursorIcon::Grabbing
+                } else {
+                    egui::CursorIcon::Grab
+                });
+            }
+        }
+        let scale = self
+            .cfg
+            .keyboard_overlay_scale
+            .clamp(TOOLS_OVERLAY_SCALE_MIN, TOOLS_OVERLAY_SCALE_MAX);
+        let display = keyboard_overlay::display_keys(
+            &self.cfg.keyboard_overlay_layout,
+            &self.cfg.keyboard_overlay_keys,
+        );
+        let now = Instant::now();
+        keyboard_overlay::paint(
+            ui.painter(),
+            rect,
+            &display,
+            scale,
+            &self.tools_snapshot,
+            now,
+            self.cfg.keyboard_overlay_show_ms,
+            self.cfg.keyboard_overlay_opacity.clamp(0, 100) as f32 / 100.0,
+        );
+        if self.tools_move_mode {
+            let radius = CornerRadius::same((12.0 * scale).round().clamp(4.0, 40.0) as u8);
+            ui.painter().rect_stroke(
+                rect.shrink(1.0),
+                radius,
+                Stroke::new(2.0, theme::accent()),
+                egui::StrokeKind::Inside,
+            );
+        }
+    }
+
+    fn show_gamepad_overlay(&mut self, ctx: &egui::Context) {
+        if !self.cfg.gamepad_overlay {
+            self.gamepad_overlay_shown_last = false;
+            self.gamepad_overlay_position_frames = 0;
+            self.gamepad_overlay_pos = None;
+            return;
+        }
+        let scale = self
+            .cfg
+            .gamepad_overlay_scale
+            .clamp(TOOLS_OVERLAY_SCALE_MIN, TOOLS_OVERLAY_SCALE_MAX);
+        let size = gamepad_overlay::overlay_size(scale);
+        let default_pos = default_tools_overlay_pos(ToolOverlayKind::Gamepad, size);
+        let configured = self
+            .cfg
+            .gamepad_overlay_x
+            .zip(self.cfg.gamepad_overlay_y)
+            .map(|(x, y)| egui::pos2(x as f32, y as f32));
+        let just_shown = !self.gamepad_overlay_shown_last;
+        if just_shown {
+            self.gamepad_overlay_pos = configured.or(Some(default_pos));
+            self.gamepad_overlay_position_frames = 5;
+        } else if configured.is_none() && self.gamepad_overlay_position_frames == 0 {
+            let needs_anchor = self
+                .gamepad_overlay_pos
+                .map(|pos| (pos - default_pos).length() > 0.5)
+                .unwrap_or(true);
+            if needs_anchor {
+                self.gamepad_overlay_pos = Some(default_pos);
+                self.gamepad_overlay_position_frames = 4;
+            }
+        } else if let Some(pos) = configured {
+            if self.gamepad_overlay_pos.is_none() {
+                self.gamepad_overlay_pos = Some(pos);
+                self.gamepad_overlay_position_frames = 4;
+            }
+        }
+        let desired = self.gamepad_overlay_pos.unwrap_or(default_pos);
+        let builder = ViewportBuilder::default()
+            .with_title(format!("{APP_NAME} Gamepad"))
+            .with_decorations(false)
+            .with_resizable(false)
+            .with_transparent(true)
+            .with_always_on_top()
+            .with_taskbar(false)
+            .with_mouse_passthrough(!self.tools_move_mode)
+            .with_position(desired)
+            .with_inner_size(size);
+        ctx.show_viewport_immediate(gamepad_overlay_viewport_id(), builder, |ui, _class| {
+            self.gamepad_overlay_ui(ui);
+        });
+        if just_shown {
+            sysinfo_win::strip_overlay_window_frames();
+        }
+        self.gamepad_overlay_shown_last = true;
+    }
+
+    fn gamepad_overlay_ui(&mut self, ui: &mut Ui) {
+        if ui.ctx().input(|input| input.viewport().close_requested()) {
+            self.cfg.gamepad_overlay = false;
+            self.gamepad_overlay_shown_last = false;
+            self.mark_dirty();
+            return;
+        }
+        self.track_tools_overlay_position(ui, ToolOverlayKind::Gamepad);
+        let rect = ui.max_rect();
+        let scale = self
+            .cfg
+            .gamepad_overlay_scale
+            .clamp(TOOLS_OVERLAY_SCALE_MIN, TOOLS_OVERLAY_SCALE_MAX);
+        if self.tools_move_mode {
+            let drag = ui.interact(
+                rect,
+                ui.id().with("fod_gamepad_overlay_drag"),
+                Sense::click_and_drag(),
+            );
+            if drag.drag_started() {
+                ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+            }
+            if drag.hovered() || drag.dragged() {
+                ui.ctx().set_cursor_icon(if drag.dragged() {
+                    egui::CursorIcon::Grabbing
+                } else {
+                    egui::CursorIcon::Grab
+                });
+            }
+        }
+        let resolved = self
+            .tools_snapshot
+            .resolve_gamepad(&self.cfg.gamepad_overlay_device);
+        let style = gamepad_overlay::GamepadStyle::from_config(&self.cfg);
+        gamepad_overlay::paint(
+            ui.painter(),
+            rect,
+            resolved.model,
+            resolved.state,
+            i18n::is_russian(),
+            self.cfg.gamepad_overlay_opacity.clamp(0, 100) as f32 / 100.0,
+            &style,
+        );
+        if self.tools_move_mode {
+            let radius = CornerRadius::same((12.0 * scale).round().clamp(4.0, 40.0) as u8);
+            ui.painter().rect_stroke(
+                rect.shrink(1.0),
+                radius,
+                Stroke::new(2.0, theme::accent()),
+                egui::StrokeKind::Inside,
+            );
+        }
+    }
+
+    fn track_tools_overlay_position(&mut self, ui: &mut Ui, kind: ToolOverlayKind) {
+        let frames = match kind {
+            ToolOverlayKind::Keyboard => &mut self.keyboard_overlay_position_frames,
+            ToolOverlayKind::Gamepad => &mut self.gamepad_overlay_position_frames,
+        };
+        if *frames > 0 {
+            let pos = match kind {
+                ToolOverlayKind::Keyboard => self.keyboard_overlay_pos,
+                ToolOverlayKind::Gamepad => self.gamepad_overlay_pos,
+            };
+            if let Some(pos) = pos {
+                ui.ctx()
+                    .send_viewport_cmd(ViewportCommand::OuterPosition(pos));
+            }
+            *frames -= 1;
+            return;
+        }
+        let outer = ui.ctx().input(|input| input.viewport().outer_rect);
+        let Some(rect) = outer else {
+            return;
+        };
+        let move_mode = self.tools_move_mode;
+        let mut dirty = false;
+        match kind {
+            ToolOverlayKind::Keyboard => {
+                self.keyboard_overlay_pos = Some(rect.min);
+                if move_mode {
+                    let x = rect.min.x.round() as i32;
+                    let y = rect.min.y.round() as i32;
+                    if self.cfg.keyboard_overlay_x != Some(x)
+                        || self.cfg.keyboard_overlay_y != Some(y)
+                    {
+                        self.cfg.keyboard_overlay_x = Some(x);
+                        self.cfg.keyboard_overlay_y = Some(y);
+                        dirty = true;
+                    }
+                }
+            }
+            ToolOverlayKind::Gamepad => {
+                self.gamepad_overlay_pos = Some(rect.min);
+                if move_mode {
+                    let x = rect.min.x.round() as i32;
+                    let y = rect.min.y.round() as i32;
+                    if self.cfg.gamepad_overlay_x != Some(x)
+                        || self.cfg.gamepad_overlay_y != Some(y)
+                    {
+                        self.cfg.gamepad_overlay_x = Some(x);
+                        self.cfg.gamepad_overlay_y = Some(y);
+                        dirty = true;
+                    }
+                }
+            }
+        }
+        if dirty {
+            self.mark_dirty();
         }
     }
 
@@ -7055,6 +9198,16 @@ impl FpsOverlayApp {
     }
 
     fn overlay_ui(&mut self, ui: &mut Ui) {
+        if ui.ctx().input(|input| input.viewport().close_requested()) {
+            self.overlay_enabled = false;
+            if self.move_mode {
+                self.move_mode = false;
+                self.save_overlay_position();
+                self.overlay_size_sent = None;
+            }
+            self.mark_dirty();
+            return;
+        }
         if self.overlay_position_frames > 0 && !self.move_mode {
             let pos = egui::pos2(self.cfg.x.max(0) as f32, self.cfg.y.max(0) as f32);
             ui.ctx()
@@ -7347,6 +9500,14 @@ impl FpsOverlayApp {
     }
 
     fn graph_ui(&mut self, ui: &mut Ui, kind: GraphKind) {
+        if ui.ctx().input(|input| input.viewport().close_requested()) {
+            match kind {
+                GraphKind::Logical => self.cfg.show_graph_logical = false,
+                GraphKind::Physical => self.cfg.show_graph_physical = false,
+            }
+            self.mark_dirty();
+            return;
+        }
         let index = Self::graph_index(kind);
         if let Some(rect) = ui.ctx().input(|i| i.viewport().outer_rect) {
             let graph = self.graph_cfg_mut(kind);
@@ -7547,6 +9708,11 @@ impl FpsOverlayApp {
                 }
                 self.auto_start_at = None;
                 self.start_capture();
+                if let Some(enabled) = self.resume_overlay_after_start.take() {
+                    if self.capture_active {
+                        self.overlay_enabled = enabled;
+                    }
+                }
             }
         }
         if let Some(at) = self.setup_at {
@@ -7559,15 +9725,84 @@ impl FpsOverlayApp {
 }
 
 impl App for FpsOverlayApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_tray_actions(ctx);
+        if self.tray_hidden {
+            self.hidden_tick(ctx);
+        }
+    }
+
     fn ui(&mut self, root: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = root.ctx().clone();
+        self.main_minimized = ctx.input(|input| input.viewport().minimized.unwrap_or(false));
+        if !self.tray_hidden {
+            self.capture_main_window_geometry(&ctx);
+        }
+
+        let close_requested = ctx.input(|input| input.viewport().close_requested());
+        if close_requested && !self.allow_close {
+            if self.tray_host.is_some() && self.hidden_ui_needed() {
+                // X with the overlay, graph windows or capture in use: hide the
+                // main window into the tray and keep only what those features
+                // need alive.
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                self.save_session_now();
+                self.tray_hidden = true;
+                self.close_tools();
+                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                ctx.request_repaint();
+            } else if self.tray_host.is_some() {
+                // Nothing needs the UI/OpenGL process: close it and hand off to
+                // the light dormant tray host (with VRAM Watch if configured).
+                self.save_session_now();
+                self.exit_disposition
+                    .store(EXIT_DORMANT_TRAY, Ordering::SeqCst);
+                self.allow_close = true;
+            } else {
+                // No tray icon available: fall back to a normal full exit.
+                self.save_session_now();
+                self.exit_disposition.store(EXIT_QUIT, Ordering::SeqCst);
+                self.allow_close = true;
+            }
+        }
+
+        if self.tray_hidden {
+            // Hidden mode draws only the windows that are actually enabled:
+            // the overlay and floating CPU graphs. All polling/state work is
+            // done by `hidden_tick` from `App::logic`; this branch is
+            // render-only.
+            if self.allow_close {
+                return;
+            }
+            self.show_overlay(&ctx);
+            if self.graph_range != GraphRange::Off && self.cfg.show_graph_logical {
+                self.show_graph(&ctx, GraphKind::Logical);
+            }
+            if self.graph_range != GraphRange::Off && self.cfg.show_graph_physical {
+                self.show_graph(&ctx, GraphKind::Physical);
+            }
+            self.show_tools_overlays(&ctx);
+            self.auto_save();
+            self.check_hidden_overlay_state(&ctx);
+            if !self.allow_close {
+                self.schedule_repaint(&ctx);
+            }
+            return;
+        }
+
+        if self.allow_close {
+            return;
+        }
+
         self.tick_language_switch(&ctx);
         self.poll_events();
-        self.poll_hotkeys();
+        self.poll_hotkeys(&ctx);
+        self.tick_automation();
+        self.sync_tools_input(&ctx);
+        self.sync_sensors();
         self.refresh_metrics();
         self.poll_hardware();
         self.poll_watch_notices();
-        self.tick_automation();
         if let Some(due) = self.vram_refresh_due {
             if Instant::now() >= due {
                 self.vram_refresh_due = None;
@@ -7575,10 +9810,14 @@ impl App for FpsOverlayApp {
             }
         }
 
-        self.show_main_ui(root, &ctx);
-        self.show_setup(&ctx);
-        self.show_dialog(&ctx);
-        self.language_switch_overlay(&ctx);
+        if !self.main_minimized {
+            // A minimized window cannot be seen, so keep building and
+            // rendering only the floating windows that can.
+            self.show_main_ui(root, &ctx);
+            self.show_setup(&ctx);
+            self.show_dialog(&ctx);
+            self.language_switch_overlay(&ctx);
+        }
         self.show_overlay(&ctx);
         if self.graph_range != GraphRange::Off && self.cfg.show_graph_logical {
             self.show_graph(&ctx, GraphKind::Logical);
@@ -7586,22 +9825,120 @@ impl App for FpsOverlayApp {
         if self.graph_range != GraphRange::Off && self.cfg.show_graph_physical {
             self.show_graph(&ctx, GraphKind::Physical);
         }
+        self.show_tools_overlays(&ctx);
         self.auto_save();
-
-        ctx.request_repaint_after(Duration::from_millis(100));
+        self.schedule_repaint(&ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        if let Some(runner) = self.runner.take() {
-            runner.stop();
+        self.save_session_now();
+        if let Some(mut monitor) = self.tools_input.take() {
+            monitor.stop();
         }
-        self.cfg.process = self.target.trim().to_owned();
-        self.save_overlay_position();
-        self.cfg.save();
+        if let Some(mut host) = self.tray_host.take() {
+            host.shutdown();
+        }
+        if let Some(runner) = self.runner.take() {
+            runner.stop_blocking();
+        }
+        self.sensors.stop();
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         [0.0, 0.0, 0.0, 0.0]
+    }
+}
+
+fn hidden_ui_needed_for(
+    overlay_visible: bool,
+    any_graph_window_visible: bool,
+    capture_active: bool,
+    tools_overlays_visible: bool,
+) -> bool {
+    overlay_visible || any_graph_window_visible || capture_active || tools_overlays_visible
+}
+
+fn tools_monitor_needed_for(
+    keyboard_overlay: bool,
+    gamepad_overlay: bool,
+    tools_open: bool,
+    devices_open: bool,
+    tray_hidden: bool,
+) -> bool {
+    keyboard_overlay || gamepad_overlay || (tools_open && devices_open && !tray_hidden)
+}
+
+fn graph_sampling_active_for(
+    tray_hidden: bool,
+    graph_range_off: bool,
+    any_graph_window_visible: bool,
+) -> bool {
+    !graph_range_off && (!tray_hidden || any_graph_window_visible)
+}
+
+fn sensors_needed_for(
+    main_visible: bool,
+    overlay_visible: bool,
+    stutter_active: bool,
+    graph_sampling: bool,
+) -> bool {
+    main_visible || overlay_visible || stutter_active || graph_sampling
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToolsOverlayDriver {
+    Gamepad,
+    Keyboard,
+}
+
+impl ToolsOverlayDriver {
+    fn viewport_id(self) -> ViewportId {
+        match self {
+            Self::Gamepad => gamepad_overlay_viewport_id(),
+            Self::Keyboard => keyboard_overlay_viewport_id(),
+        }
+    }
+}
+
+/// Picks the visible overlay window that paces frames while the main window
+/// cannot paint (hidden in the tray or minimized). eframe throttles repaint
+/// requests aimed at an invisible/minimized window to 100 ms, while the
+/// overlay window is visible; one driver suffices because a single root pass
+/// paints every enabled overlay viewport.
+fn tools_overlay_driver_for(
+    root_cannot_paint: bool,
+    gamepad_overlay: bool,
+    keyboard_overlay: bool,
+) -> Option<ToolsOverlayDriver> {
+    if !root_cannot_paint {
+        return None;
+    }
+    if gamepad_overlay {
+        Some(ToolsOverlayDriver::Gamepad)
+    } else if keyboard_overlay {
+        Some(ToolsOverlayDriver::Keyboard)
+    } else {
+        None
+    }
+}
+
+/// Repaint delay requested from the hidden root window while the main window
+/// sits in the tray. When a tools overlay drives its own ~60 Hz frames, the
+/// root only keeps a rare fallback tick instead of duplicating them.
+fn hidden_repaint_delay_for(
+    overlay_driven: bool,
+    overlay_visible: bool,
+    capture_active: bool,
+    graph_windows: bool,
+) -> Duration {
+    if overlay_driven {
+        Duration::from_millis(500)
+    } else if overlay_visible || (capture_active && !graph_windows) {
+        Duration::from_millis(100)
+    } else if graph_windows {
+        Duration::from_millis(250)
+    } else {
+        Duration::from_millis(500)
     }
 }
 
@@ -7689,6 +10026,207 @@ fn disk_color(kind: &str) -> Color32 {
     } else {
         MUTED
     }
+}
+
+fn ram_slot_panel(ui: &mut Ui, slots: &[RamSlotInventory]) {
+    Frame::NONE
+        .fill(theme::BG)
+        .stroke(Stroke::new(1.0, theme::BORDER_SOFT))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let installed: Vec<&str> = slots
+                .iter()
+                .filter(|slot| slot.populated)
+                .map(|slot| slot.label.as_str())
+                .collect();
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(tr!("MEMORY SLOTS", "СЛОТЫ ПАМЯТИ"))
+                        .size(8.0)
+                        .color(FAINT)
+                        .family(theme::semibold_family()),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let text = if installed.is_empty() {
+                        tr!("none", "нет").to_owned()
+                    } else {
+                        installed.join(" · ")
+                    };
+                    ui.label(
+                        RichText::new(text)
+                            .size(9.0)
+                            .color(if installed.is_empty() {
+                                FAINT
+                            } else {
+                                theme::accent()
+                            })
+                            .family(FontFamily::Monospace),
+                    );
+                });
+            });
+            ui.add_space(8.0);
+            let mut previous_channel: Option<&str> = None;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for slot in slots {
+                    let channel = if slot.channel.is_empty() {
+                        None
+                    } else {
+                        Some(slot.channel.as_str())
+                    };
+                    if let (Some(previous), Some(current)) = (previous_channel, channel) {
+                        if previous != current {
+                            ui.add_space(18.0);
+                        }
+                    }
+                    ram_slot_tile(ui, slot);
+                    previous_channel = channel;
+                }
+            });
+        });
+}
+
+fn ram_slot_tile(ui: &mut Ui, slot: &RamSlotInventory) {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(48.0, 88.0), Sense::hover());
+    let painter = ui.painter();
+    let accent = theme::accent();
+    let stick = Rect::from_center_size(
+        egui::pos2(rect.center().x, rect.top() + 32.0),
+        Vec2::new(32.0, 60.0),
+    );
+    if slot.populated {
+        painter.rect_filled(
+            stick,
+            CornerRadius::same(4),
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 44),
+        );
+        painter.rect_stroke(
+            stick,
+            CornerRadius::same(4),
+            Stroke::new(1.4, accent),
+            egui::StrokeKind::Inside,
+        );
+        for index in 0..7 {
+            let x = stick.left() + 4.0 + index as f32 * 4.0;
+            painter.rect_filled(
+                Rect::from_min_size(egui::pos2(x, stick.bottom() - 6.0), Vec2::new(2.0, 4.0)),
+                CornerRadius::same(1),
+                Color32::from_rgb(0xc9, 0xa8, 0x66),
+            );
+        }
+        for offset in [24.0, 34.0, 44.0] {
+            let chip = Rect::from_center_size(
+                egui::pos2(stick.center().x, stick.top() + offset),
+                Vec2::new(16.0, 7.0),
+            );
+            painter.rect_filled(chip, CornerRadius::same(1), theme::BG);
+            painter.rect_stroke(
+                chip,
+                CornerRadius::same(1),
+                Stroke::new(1.0, BORDER),
+                egui::StrokeKind::Inside,
+            );
+        }
+        if let Some(module) = &slot.module {
+            let label = if module.size_bytes == 0 {
+                "?".to_owned()
+            } else {
+                format_size(module.size_bytes).replace(' ', "")
+            };
+            painter.text(
+                egui::pos2(stick.center().x, stick.top() + 12.0),
+                Align2::CENTER_CENTER,
+                label,
+                FontId::new(8.2, theme::semibold_family()),
+                TEXT,
+            );
+        }
+    } else {
+        painter.rect_filled(stick, CornerRadius::same(4), theme::CARD3);
+        painter.rect_stroke(
+            stick,
+            CornerRadius::same(4),
+            Stroke::new(1.0, BORDER),
+            egui::StrokeKind::Inside,
+        );
+        painter.line_segment(
+            [
+                egui::pos2(stick.center().x - 6.0, stick.center().y),
+                egui::pos2(stick.center().x + 6.0, stick.center().y),
+            ],
+            Stroke::new(1.0, BORDER),
+        );
+    }
+    painter.text(
+        egui::pos2(rect.center().x, rect.top() + 76.0),
+        Align2::CENTER_CENTER,
+        &slot.label,
+        FontId::new(9.5, theme::semibold_family()),
+        if slot.populated { accent } else { FAINT },
+    );
+
+    response.on_hover_ui(|ui| {
+        ui.set_max_width(300.0);
+        ui.label(
+            RichText::new(&slot.label)
+                .size(11.0)
+                .color(TEXT)
+                .family(theme::semibold_family()),
+        );
+        let reference = match (slot.bank.is_empty(), slot.locator.is_empty()) {
+            (false, false) => format!("{} · {}", slot.bank, slot.locator),
+            (false, true) => slot.bank.clone(),
+            (true, false) => slot.locator.clone(),
+            (true, true) => String::new(),
+        };
+        if !reference.is_empty() {
+            ui.label(
+                RichText::new(reference)
+                    .size(8.6)
+                    .color(FAINT)
+                    .family(FontFamily::Monospace),
+            );
+        }
+        if let Some(module) = &slot.module {
+            let speed = if module.configured_mhz > 0 {
+                module.configured_mhz
+            } else {
+                module.speed_mhz
+            };
+            let kind = if module.kind.is_empty() {
+                "DDR"
+            } else {
+                module.kind.as_str()
+            };
+            ui.label(
+                RichText::new(format!(
+                    "{} · {kind}-{speed}",
+                    format_size(module.size_bytes)
+                ))
+                .size(9.2)
+                .color(theme::accent()),
+            );
+            if !module.manufacturer.is_empty() {
+                ui.label(RichText::new(&module.manufacturer).size(9.0).color(MUTED));
+            }
+            if !module.part_number.is_empty() {
+                ui.label(
+                    RichText::new(&module.part_number)
+                        .size(8.6)
+                        .color(FAINT)
+                        .family(FontFamily::Monospace),
+                );
+            }
+        } else {
+            ui.label(
+                RichText::new(tr!("Empty slot", "Слот свободен"))
+                    .size(9.0)
+                    .color(FAINT),
+            );
+        }
+    });
 }
 
 fn strip_stat(ui: &mut Ui, value: &str, unit: &str, color: Color32) {
@@ -8954,6 +11492,16 @@ fn action_button(
     enabled && response.clicked()
 }
 
+fn gamepad_color_to_hex(color: Color32) -> String {
+    format!("#{:02x}{:02x}{:02x}", color.r(), color.g(), color.b())
+}
+
+fn gamepad_parse_hex(value: &str) -> Option<Color32> {
+    let normalized = config::normalize_hex_color(value)?;
+    let (r, g, b) = hex_to_rgb(&normalized);
+    Some(Color32::from_rgb(r, g, b))
+}
+
 fn icon_button(ui: &mut Ui, icon: theme::Icon, size: f32) -> bool {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     let painter = ui.painter();
@@ -9024,9 +11572,9 @@ fn top_pill(ui: &mut Ui, icon: Option<theme::Icon>, text: &str, strong: bool) {
     );
 }
 
-fn tokens_button(ui: &mut Ui) -> bool {
+fn customization_button(ui: &mut Ui) -> bool {
     let width = ui.available_width();
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 32.0), Sense::click());
     let painter = ui.painter();
     painter.rect_filled(
         rect,
@@ -9040,7 +11588,14 @@ fn tokens_button(ui: &mut Ui) -> bool {
     painter.rect_stroke(
         rect,
         CornerRadius::same(8),
-        Stroke::new(1.0, BORDER),
+        Stroke::new(
+            1.0,
+            if response.hovered() {
+                theme::accent()
+            } else {
+                BORDER
+            },
+        ),
         egui::StrokeKind::Inside,
     );
     theme::paint_icon(
@@ -9050,19 +11605,15 @@ fn tokens_button(ui: &mut Ui) -> bool {
             Vec2::splat(12.0),
         ),
         theme::Icon::Sliders,
-        if response.hovered() {
-            theme::accent()
-        } else {
-            MUTED
-        },
+        theme::accent(),
         1.4,
     );
     painter.text(
         egui::pos2(rect.left() + 28.0, rect.center().y),
         Align2::LEFT_CENTER,
-        tr!("Design tokens", "Токены дизайна"),
-        FontId::new(9.0, FontFamily::Proportional),
-        MUTED,
+        tr!("Customization", "Кастомизация"),
+        FontId::new(9.5, theme::semibold_family()),
+        if response.hovered() { TEXT } else { MUTED },
     );
     if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -9070,38 +11621,119 @@ fn tokens_button(ui: &mut Ui) -> bool {
     response.clicked()
 }
 
-fn token_section(ui: &mut Ui, title: &str) {
-    ui.label(
-        RichText::new(title)
-            .size(8.0)
-            .color(FAINT)
-            .family(theme::semibold_family()),
+fn tools_button(ui: &mut Ui, active: bool) -> bool {
+    let width = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 32.0), Sense::click());
+    let painter = ui.painter();
+    let hot = active || response.hovered();
+    painter.rect_filled(
+        rect,
+        CornerRadius::same(8),
+        if hot { CARD2 } else { theme::CARD3 },
     );
-    ui.add_space(3.0);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(1.0, if hot { theme::accent() } else { BORDER }),
+        egui::StrokeKind::Inside,
+    );
+    theme::paint_icon(
+        painter,
+        Rect::from_center_size(
+            egui::pos2(rect.left() + 15.0, rect.center().y),
+            Vec2::splat(13.0),
+        ),
+        theme::Icon::Tools,
+        theme::accent(),
+        1.4,
+    );
+    painter.text(
+        egui::pos2(rect.left() + 28.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        tr!("Tools", "Инструменты"),
+        FontId::new(9.5, theme::semibold_family()),
+        if hot { TEXT } else { MUTED },
+    );
+    if active {
+        painter.circle_filled(
+            egui::pos2(rect.right() - 11.0, rect.center().y),
+            2.6,
+            theme::accent(),
+        );
+    }
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response.clicked()
 }
 
-fn token_row(ui: &mut Ui, color: Color32, name: &str, hex: &str) {
+fn tools_status_row(ui: &mut Ui, color: Color32, text: &str) {
     ui.horizontal(|ui| {
-        let (swatch, _) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
-        ui.painter()
-            .rect_filled(swatch, CornerRadius::same(3), color);
-        ui.painter().rect_stroke(
-            swatch,
-            CornerRadius::same(3),
-            Stroke::new(1.0, BORDER),
-            egui::StrokeKind::Inside,
-        );
-        ui.label(RichText::new(name).size(9.0).color(MUTED));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(
-                RichText::new(hex)
-                    .size(8.0)
-                    .color(FAINT)
-                    .family(FontFamily::Monospace),
-            );
-        });
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(10.0, 14.0), Sense::hover());
+        ui.painter().circle_filled(rect.center(), 3.0, color);
+        ui.label(RichText::new(text).size(9.2).color(MUTED));
     });
-    ui.add_space(1.0);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ToolOverlayKind {
+    Keyboard,
+    Gamepad,
+}
+
+fn system_dpi_scale() -> f32 {
+    use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
+    let dpi = unsafe { GetDpiForSystem() };
+    if dpi >= 48 { dpi as f32 / 96.0 } else { 1.0 }
+}
+
+/// Primary monitor work area (excluding the taskbar) in egui points.
+fn primary_work_area_points() -> Option<Rect> {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETWORKAREA, SystemParametersInfoW};
+    let mut rc = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    let ok = unsafe {
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut rc as *mut RECT as *mut c_void, 0)
+    };
+    if ok == 0 || rc.right <= rc.left || rc.bottom <= rc.top {
+        return None;
+    }
+    let scale = system_dpi_scale();
+    Some(Rect::from_min_max(
+        egui::pos2(rc.left as f32 / scale, rc.top as f32 / scale),
+        egui::pos2(rc.right as f32 / scale, rc.bottom as f32 / scale),
+    ))
+}
+
+fn virtual_work_area_points() -> Option<Rect> {
+    let (vx, vy, vw, vh) = virtual_screen_bounds()?;
+    let scale = system_dpi_scale();
+    Some(Rect::from_min_max(
+        egui::pos2(vx as f32 / scale, vy as f32 / scale),
+        egui::pos2((vx + vw) as f32 / scale, (vy + vh) as f32 / scale),
+    ))
+}
+
+/// Default overlay placement: keyboard bottom-centre, gamepad bottom-right.
+fn default_tools_overlay_pos(kind: ToolOverlayKind, size: Vec2) -> egui::Pos2 {
+    let Some(area) = primary_work_area_points().or_else(virtual_work_area_points) else {
+        return egui::pos2(TOOLS_OVERLAY_MARGIN, TOOLS_OVERLAY_MARGIN);
+    };
+    let x = match kind {
+        ToolOverlayKind::Keyboard => {
+            area.left() + ((area.width() - size.x) * 0.5).max(TOOLS_OVERLAY_MARGIN)
+        }
+        ToolOverlayKind::Gamepad => {
+            (area.right() - size.x - TOOLS_OVERLAY_MARGIN).max(area.left() + TOOLS_OVERLAY_MARGIN)
+        }
+    };
+    let y = (area.bottom() - size.y - TOOLS_OVERLAY_MARGIN).max(area.top() + TOOLS_OVERLAY_MARGIN);
+    egui::pos2(x.round(), y.round())
 }
 
 fn overlay_pad(font_size: f32) -> f32 {
@@ -10744,4 +13376,112 @@ fn app_y(cfg: &Config) -> f32 {
 
 fn overlay_viewport_id() -> ViewportId {
     ViewportId::from_hash_of(OVERLAY_VIEWPORT)
+}
+
+fn keyboard_overlay_viewport_id() -> ViewportId {
+    ViewportId::from_hash_of(KEYBOARD_OVERLAY_VIEWPORT)
+}
+
+fn gamepad_overlay_viewport_id() -> ViewportId {
+    ViewportId::from_hash_of(GAMEPAD_OVERLAY_VIEWPORT)
+}
+
+#[cfg(test)]
+mod tray_hidden_work_tests {
+    use super::*;
+
+    #[test]
+    fn dormant_only_when_no_ui_feature_is_active() {
+        assert!(!hidden_ui_needed_for(false, false, false, false));
+        assert!(hidden_ui_needed_for(true, false, false, false));
+        assert!(hidden_ui_needed_for(false, true, false, false));
+        assert!(hidden_ui_needed_for(false, false, true, false));
+        assert!(hidden_ui_needed_for(false, false, false, true));
+        assert!(hidden_ui_needed_for(true, true, true, true));
+    }
+
+    #[test]
+    fn graph_history_pauses_only_when_hidden_without_graph_window() {
+        assert!(graph_sampling_active_for(false, false, false));
+        assert!(graph_sampling_active_for(false, false, true));
+        assert!(!graph_sampling_active_for(true, false, false));
+        assert!(graph_sampling_active_for(true, false, true));
+        assert!(!graph_sampling_active_for(false, true, true));
+        assert!(!graph_sampling_active_for(true, true, true));
+    }
+
+    #[test]
+    fn sensors_stop_while_hidden_unless_needed() {
+        assert!(sensors_needed_for(true, false, false, false));
+        assert!(!sensors_needed_for(false, false, false, false));
+        assert!(sensors_needed_for(false, true, false, false));
+        assert!(sensors_needed_for(false, false, true, false));
+        assert!(sensors_needed_for(false, false, false, true));
+    }
+
+    #[test]
+    fn tools_monitor_runs_only_for_overlays_or_expanded_devices_folder() {
+        assert!(!tools_monitor_needed_for(false, false, false, false, false));
+        assert!(!tools_monitor_needed_for(false, false, true, false, false));
+        assert!(!tools_monitor_needed_for(false, false, true, true, true));
+        assert!(tools_monitor_needed_for(false, false, true, true, false));
+        assert!(tools_monitor_needed_for(true, false, false, false, false));
+        assert!(tools_monitor_needed_for(false, true, false, false, false));
+        assert!(tools_monitor_needed_for(true, true, false, false, true));
+    }
+
+    #[test]
+    fn tray_overlay_driver_picks_one_visible_window_only_while_root_cannot_paint() {
+        assert_eq!(tools_overlay_driver_for(false, true, true), None);
+        assert_eq!(tools_overlay_driver_for(true, false, false), None);
+        assert_eq!(
+            tools_overlay_driver_for(true, true, false),
+            Some(ToolsOverlayDriver::Gamepad)
+        );
+        assert_eq!(
+            tools_overlay_driver_for(true, true, true),
+            Some(ToolsOverlayDriver::Gamepad)
+        );
+        assert_eq!(
+            tools_overlay_driver_for(true, false, true),
+            Some(ToolsOverlayDriver::Keyboard)
+        );
+    }
+
+    #[test]
+    fn hidden_root_only_keeps_fallback_tick_while_overlay_drives_frames() {
+        assert_eq!(
+            hidden_repaint_delay_for(true, true, false, false),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            hidden_repaint_delay_for(true, false, false, false),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            hidden_repaint_delay_for(false, true, false, false),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            hidden_repaint_delay_for(false, false, true, false),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            hidden_repaint_delay_for(false, false, false, true),
+            Duration::from_millis(250)
+        );
+        assert_eq!(
+            hidden_repaint_delay_for(false, false, false, false),
+            Duration::from_millis(500)
+        );
+    }
+
+    #[test]
+    fn startup_page_ignores_saved_restore_page() {
+        let mut cfg = Config::default();
+        cfg.restore_page = "graphs".to_owned();
+        assert_eq!(startup_page_for(&cfg), Page::Overview);
+        cfg.restore_page = "win".to_owned();
+        assert_eq!(startup_page_for(&cfg), Page::Overview);
+    }
 }

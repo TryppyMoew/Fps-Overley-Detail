@@ -8,6 +8,9 @@ use crate::i18n::Language;
 pub const DEFAULT_FONT_SIZE: i32 = 13;
 pub const DEFAULT_COLOR: &str = "#80ff00";
 pub const DEFAULT_OPACITY: i32 = 88;
+pub const DEFAULT_TOOLS_OPACITY: i32 = 88;
+pub const TOOLS_OVERLAY_SCALE_MIN: f32 = 0.6;
+pub const TOOLS_OVERLAY_SCALE_MAX: f32 = 2.0;
 pub const DEFAULT_CPU_COLOR: &str = "#5aa9ff";
 pub const DEFAULT_GPU_COLOR: &str = "#c08bff";
 pub const DEFAULT_RAM_COLOR: &str = "#ffb454";
@@ -35,6 +38,61 @@ fn default_stutter_manual_hotkey() -> String {
 
 fn default_stutter_schema_version() -> u32 {
     2
+}
+
+fn default_restore_page() -> String {
+    "overview".to_owned()
+}
+
+fn default_window_width() -> i32 {
+    800
+}
+
+fn default_window_height() -> i32 {
+    760
+}
+
+fn default_keyboard_overlay_layout() -> String {
+    "tkl".to_owned()
+}
+
+fn default_overlay_scale() -> f32 {
+    1.0
+}
+
+fn default_tools_opacity() -> i32 {
+    DEFAULT_TOOLS_OPACITY
+}
+
+fn default_gamepad_body_opacity() -> i32 {
+    100
+}
+
+fn default_gamepad_stick_travel() -> i32 {
+    100
+}
+
+fn normalize_optional_hex(value: &mut String) {
+    if value.trim().is_empty() {
+        value.clear();
+    } else if let Some(normalized) = normalize_hex_color(value) {
+        *value = normalized;
+    } else {
+        value.clear();
+    }
+}
+
+fn normalize_face_color(value: &mut String) {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        value.clear();
+    } else if trimmed.eq_ignore_ascii_case("none") {
+        *value = "none".to_owned();
+    } else if let Some(normalized) = normalize_hex_color(trimmed) {
+        *value = normalized;
+    } else {
+        value.clear();
+    }
 }
 
 pub const STUTTER_SCHEMA_VERSION: u32 = 2;
@@ -200,6 +258,105 @@ pub struct Config {
     /// One-time migration marker for the stutter settings schema.
     #[serde(default = "default_stutter_schema_version")]
     pub stutter_schema_version: u32,
+    /// Session restore: main UI page, e.g. "overview" or "graphs".
+    #[serde(default = "default_restore_page")]
+    pub restore_page: String,
+    /// Session restore: whether the overlay hotkey toggle was on.
+    #[serde(default = "default_true")]
+    pub restore_overlay_enabled: bool,
+    /// Session restore: capture was running when the app closed.
+    #[serde(default)]
+    pub restore_capture_active: bool,
+    /// Session restore: overlay move mode was active when the app closed.
+    #[serde(default)]
+    pub restore_move_mode: bool,
+    /// Main window outer position (egui points). None = center on startup.
+    #[serde(default)]
+    pub window_x: Option<i32>,
+    #[serde(default)]
+    pub window_y: Option<i32>,
+    /// Main window inner size (egui points).
+    #[serde(default = "default_window_width")]
+    pub window_width: i32,
+    #[serde(default = "default_window_height")]
+    pub window_height: i32,
+    /// Session restore: main window was maximized.
+    #[serde(default)]
+    pub window_maximized: bool,
+    /// Offer to start FOD at Windows logon in the light dormant tray mode.
+    #[serde(default)]
+    pub autostart: bool,
+    /// Tools: floating live keyboard overlay.
+    #[serde(default)]
+    pub keyboard_overlay: bool,
+    /// Tools: show per-key hold time in ms (key down -> key up).
+    #[serde(default = "default_true")]
+    pub keyboard_overlay_show_ms: bool,
+    /// Keyboard overlay layout: tkl (87 keys) | full (104 keys).
+    #[serde(default = "default_keyboard_overlay_layout")]
+    pub keyboard_overlay_layout: String,
+    #[serde(default = "default_overlay_scale")]
+    pub keyboard_overlay_scale: f32,
+    /// None = default bottom-center of the primary work area.
+    #[serde(default)]
+    pub keyboard_overlay_x: Option<i32>,
+    #[serde(default)]
+    pub keyboard_overlay_y: Option<i32>,
+    /// Empty = all physical keyboards; otherwise a raw device path.
+    #[serde(default)]
+    pub keyboard_overlay_device: String,
+    /// Scan-code ids of the keys shown on the keyboard overlay. Empty = all keys.
+    #[serde(default)]
+    pub keyboard_overlay_keys: Vec<u16>,
+    /// Background opacity of the keyboard overlay, 0-100 %.
+    #[serde(default = "default_tools_opacity")]
+    pub keyboard_overlay_opacity: i32,
+    /// Tools: floating live gamepad overlay.
+    #[serde(default)]
+    pub gamepad_overlay: bool,
+    #[serde(default = "default_overlay_scale")]
+    pub gamepad_overlay_scale: f32,
+    /// Background opacity of the gamepad overlay, 0-100 %.
+    #[serde(default = "default_tools_opacity")]
+    pub gamepad_overlay_opacity: i32,
+    /// None = default bottom-right of the primary work area.
+    #[serde(default)]
+    pub gamepad_overlay_x: Option<i32>,
+    #[serde(default)]
+    pub gamepad_overlay_y: Option<i32>,
+    /// Empty = auto (first physical controller); otherwise a device id.
+    #[serde(default)]
+    pub gamepad_overlay_device: String,
+    /// Gamepad customization: opacity of the controller body, 0-100 %.
+    #[serde(default = "default_gamepad_body_opacity")]
+    pub gamepad_overlay_body_opacity: i32,
+    /// Stick marker travel multipliers in percent (0-200), applied to both sticks.
+    #[serde(default = "default_gamepad_stick_travel")]
+    pub gamepad_overlay_stick_x: i32,
+    #[serde(default = "default_gamepad_stick_travel")]
+    pub gamepad_overlay_stick_y: i32,
+    /// Empty = built-in color.
+    #[serde(default)]
+    pub gamepad_overlay_body_color: String,
+    #[serde(default)]
+    pub gamepad_overlay_contour_color: String,
+    #[serde(default)]
+    pub gamepad_overlay_bumper_color: String,
+    #[serde(default)]
+    pub gamepad_overlay_trigger_color: String,
+    #[serde(default)]
+    pub gamepad_overlay_stick_color: String,
+    #[serde(default)]
+    pub gamepad_overlay_dpad_color: String,
+    /// Face button settings: empty = standard, "none" = no color, "#rrggbb" = custom.
+    #[serde(default)]
+    pub gamepad_overlay_face_x: String,
+    #[serde(default)]
+    pub gamepad_overlay_face_y: String,
+    #[serde(default)]
+    pub gamepad_overlay_face_b: String,
+    #[serde(default)]
+    pub gamepad_overlay_face_a: String,
 }
 
 impl Default for Config {
@@ -259,6 +416,44 @@ impl Default for Config {
             stutter_overlay_line: true,
             stutter_sound: false,
             stutter_schema_version: STUTTER_SCHEMA_VERSION,
+            restore_page: default_restore_page(),
+            restore_overlay_enabled: true,
+            restore_capture_active: false,
+            restore_move_mode: false,
+            window_x: None,
+            window_y: None,
+            window_width: default_window_width(),
+            window_height: default_window_height(),
+            window_maximized: false,
+            autostart: false,
+            keyboard_overlay: false,
+            keyboard_overlay_show_ms: true,
+            keyboard_overlay_layout: default_keyboard_overlay_layout(),
+            keyboard_overlay_scale: 1.0,
+            keyboard_overlay_x: None,
+            keyboard_overlay_y: None,
+            keyboard_overlay_device: String::new(),
+            keyboard_overlay_keys: Vec::new(),
+            keyboard_overlay_opacity: DEFAULT_TOOLS_OPACITY,
+            gamepad_overlay: false,
+            gamepad_overlay_scale: 1.0,
+            gamepad_overlay_opacity: DEFAULT_TOOLS_OPACITY,
+            gamepad_overlay_x: None,
+            gamepad_overlay_y: None,
+            gamepad_overlay_device: String::new(),
+            gamepad_overlay_body_opacity: 100,
+            gamepad_overlay_stick_x: 100,
+            gamepad_overlay_stick_y: 100,
+            gamepad_overlay_body_color: String::new(),
+            gamepad_overlay_contour_color: String::new(),
+            gamepad_overlay_bumper_color: String::new(),
+            gamepad_overlay_trigger_color: String::new(),
+            gamepad_overlay_stick_color: String::new(),
+            gamepad_overlay_dpad_color: String::new(),
+            gamepad_overlay_face_x: String::new(),
+            gamepad_overlay_face_y: String::new(),
+            gamepad_overlay_face_b: String::new(),
+            gamepad_overlay_face_a: String::new(),
         }
     }
 }
@@ -425,6 +620,135 @@ impl Config {
         self.stutter_median_extra_ms = self.stutter_median_extra_ms.clamp(8.0, 100.0);
         self.stutter_manual_hotkey = normalize_stutter_hotkey(&self.stutter_manual_hotkey);
         self.stutter_schema_version = STUTTER_SCHEMA_VERSION;
+        if !matches!(
+            self.restore_page.as_str(),
+            "overview" | "win" | "capture" | "vram" | "overlay" | "graphs" | "stutter"
+        ) {
+            self.restore_page = default_restore_page();
+        }
+        self.window_width = self.window_width.clamp(740, 16_384);
+        self.window_height = self.window_height.clamp(620, 16_384);
+        match (self.window_x, self.window_y) {
+            (Some(x), Some(y)) => {
+                self.window_x = Some(x.clamp(-32_000, 32_000));
+                self.window_y = Some(y.clamp(-32_000, 32_000));
+            }
+            _ => {
+                self.window_x = None;
+                self.window_y = None;
+            }
+        }
+        if !matches!(self.keyboard_overlay_layout.as_str(), "tkl" | "full") {
+            self.keyboard_overlay_layout = default_keyboard_overlay_layout();
+        }
+        for scale in [
+            &mut self.keyboard_overlay_scale,
+            &mut self.gamepad_overlay_scale,
+        ] {
+            if !scale.is_finite() {
+                *scale = 1.0;
+            }
+            *scale = scale.clamp(TOOLS_OVERLAY_SCALE_MIN, TOOLS_OVERLAY_SCALE_MAX);
+        }
+        self.keyboard_overlay_opacity = self.keyboard_overlay_opacity.clamp(0, 100);
+        self.gamepad_overlay_opacity = self.gamepad_overlay_opacity.clamp(0, 100);
+        self.gamepad_overlay_body_opacity = self.gamepad_overlay_body_opacity.clamp(0, 100);
+        self.gamepad_overlay_stick_x = self.gamepad_overlay_stick_x.clamp(0, 200);
+        self.gamepad_overlay_stick_y = self.gamepad_overlay_stick_y.clamp(0, 200);
+        for value in [
+            &mut self.gamepad_overlay_body_color,
+            &mut self.gamepad_overlay_contour_color,
+            &mut self.gamepad_overlay_bumper_color,
+            &mut self.gamepad_overlay_trigger_color,
+            &mut self.gamepad_overlay_stick_color,
+            &mut self.gamepad_overlay_dpad_color,
+        ] {
+            normalize_optional_hex(value);
+        }
+        for value in [
+            &mut self.gamepad_overlay_face_x,
+            &mut self.gamepad_overlay_face_y,
+            &mut self.gamepad_overlay_face_b,
+            &mut self.gamepad_overlay_face_a,
+        ] {
+            normalize_face_color(value);
+        }
+        self.keyboard_overlay_keys
+            .retain(|id| crate::keyboard_overlay::is_known_key(*id));
+        self.keyboard_overlay_keys.sort_unstable();
+        self.keyboard_overlay_keys.dedup();
+        for (x, y) in [
+            (&mut self.keyboard_overlay_x, &mut self.keyboard_overlay_y),
+            (&mut self.gamepad_overlay_x, &mut self.gamepad_overlay_y),
+        ] {
+            match (*x, *y) {
+                (Some(xv), Some(yv)) => {
+                    *x = Some(xv.clamp(-32_000, 32_000));
+                    *y = Some(yv.clamp(-32_000, 32_000));
+                }
+                _ => {
+                    *x = None;
+                    *y = None;
+                }
+            }
+        }
+        for device in [
+            &mut self.keyboard_overlay_device,
+            &mut self.gamepad_overlay_device,
+        ] {
+            *device = device.trim().to_owned();
+            if device.chars().count() > 1024 || device.chars().any(|c| c.is_control()) {
+                device.clear();
+            }
+        }
+    }
+
+    /// Tools overlays are opt-in for each UI session: clear the persisted
+    /// on/off flags on launch while keeping all layout and device settings.
+    /// Returns true when a stored flag was on.
+    pub fn reset_tools_overlays_for_startup(&mut self) -> bool {
+        let was_enabled = self.keyboard_overlay || self.gamepad_overlay;
+        self.keyboard_overlay = false;
+        self.gamepad_overlay = false;
+        was_enabled
+    }
+
+    pub fn gamepad_customization_is_default(&self) -> bool {
+        self.gamepad_overlay_body_opacity == 100
+            && self.gamepad_overlay_stick_x == 100
+            && self.gamepad_overlay_stick_y == 100
+            && self.gamepad_overlay_body_color.is_empty()
+            && self.gamepad_overlay_contour_color.is_empty()
+            && self.gamepad_overlay_bumper_color.is_empty()
+            && self.gamepad_overlay_trigger_color.is_empty()
+            && self.gamepad_overlay_stick_color.is_empty()
+            && self.gamepad_overlay_dpad_color.is_empty()
+            && self.gamepad_overlay_face_x.is_empty()
+            && self.gamepad_overlay_face_y.is_empty()
+            && self.gamepad_overlay_face_b.is_empty()
+            && self.gamepad_overlay_face_a.is_empty()
+    }
+
+    /// Restores the stock gamepad look without touching overlay size,
+    /// background opacity, position or the selected device.
+    pub fn reset_gamepad_customization(&mut self) -> bool {
+        if self.gamepad_customization_is_default() {
+            return false;
+        }
+        self.gamepad_overlay_body_opacity = 100;
+        self.gamepad_overlay_stick_x = 100;
+        self.gamepad_overlay_stick_y = 100;
+        self.gamepad_overlay_body_color.clear();
+        self.gamepad_overlay_contour_color.clear();
+        self.gamepad_overlay_bumper_color.clear();
+        self.gamepad_overlay_trigger_color.clear();
+        self.gamepad_overlay_stick_color.clear();
+        self.gamepad_overlay_dpad_color.clear();
+        self.gamepad_overlay_face_x.clear();
+        self.gamepad_overlay_face_y.clear();
+        self.gamepad_overlay_face_b.clear();
+        self.gamepad_overlay_face_a.clear();
+        true
     }
 
     pub fn manual_mode(&self) -> bool {
@@ -651,5 +975,298 @@ mod tests {
     fn config_with_bom_is_not_reset() {
         let value = parse_config_json("\u{feff}{\"opacity\": 42}").expect("config should parse");
         assert_eq!(value["opacity"], 42);
+    }
+
+    #[test]
+    fn session_restore_fields_default_for_old_configs() {
+        let cfg: Config = serde_json::from_str("{\"opacity\": 42}").expect("config should parse");
+        assert_eq!(cfg.opacity, 42);
+        assert_eq!(cfg.restore_page, "overview");
+        assert!(cfg.restore_overlay_enabled);
+        assert!(!cfg.restore_capture_active);
+        assert!(!cfg.restore_move_mode);
+        assert_eq!(cfg.window_x, None);
+        assert_eq!(cfg.window_y, None);
+        assert_eq!(cfg.window_width, 800);
+        assert_eq!(cfg.window_height, 760);
+        assert!(!cfg.window_maximized);
+        assert!(!cfg.autostart);
+    }
+
+    #[test]
+    fn session_restore_fields_round_trip_and_normalize() {
+        let mut cfg = Config::default();
+        cfg.restore_page = "graphs".to_owned();
+        cfg.restore_overlay_enabled = false;
+        cfg.restore_capture_active = true;
+        cfg.restore_move_mode = true;
+        cfg.window_x = Some(123);
+        cfg.window_y = Some(-45);
+        cfg.window_width = 1024;
+        cfg.window_height = 700;
+        cfg.window_maximized = true;
+        cfg.autostart = true;
+        let text = serde_json::to_string(&cfg).expect("config should serialize");
+        let parsed: Config = serde_json::from_str(&text).expect("config should parse");
+        assert_eq!(parsed.restore_page, "graphs");
+        assert!(!parsed.restore_overlay_enabled);
+        assert!(parsed.restore_capture_active);
+        assert!(parsed.restore_move_mode);
+        assert_eq!(parsed.window_x, Some(123));
+        assert_eq!(parsed.window_y, Some(-45));
+        assert_eq!(parsed.window_width, 1024);
+        assert_eq!(parsed.window_height, 700);
+        assert!(parsed.window_maximized);
+        assert!(parsed.autostart);
+
+        let mut bad = Config::default();
+        bad.restore_page = "nope".to_owned();
+        bad.window_x = Some(5);
+        bad.window_y = None;
+        bad.window_width = 10;
+        bad.window_height = 10;
+        bad.normalize();
+        assert_eq!(bad.restore_page, "overview");
+        assert_eq!(bad.window_x, None);
+        assert_eq!(bad.window_y, None);
+        assert_eq!(bad.window_width, 740);
+        assert_eq!(bad.window_height, 620);
+    }
+
+    #[test]
+    fn tools_fields_default_for_old_configs() {
+        let cfg: Config = serde_json::from_str("{\"opacity\": 42}").expect("config should parse");
+        assert_eq!(cfg.opacity, 42);
+        assert!(!cfg.keyboard_overlay);
+        assert!(cfg.keyboard_overlay_show_ms);
+        assert_eq!(cfg.keyboard_overlay_layout, "tkl");
+        assert_eq!(cfg.keyboard_overlay_scale, 1.0);
+        assert_eq!(cfg.keyboard_overlay_x, None);
+        assert_eq!(cfg.keyboard_overlay_y, None);
+        assert_eq!(cfg.keyboard_overlay_device, "");
+        assert!(cfg.keyboard_overlay_keys.is_empty());
+        assert_eq!(cfg.keyboard_overlay_opacity, 88);
+        assert!(!cfg.gamepad_overlay);
+        assert_eq!(cfg.gamepad_overlay_scale, 1.0);
+        assert_eq!(cfg.gamepad_overlay_opacity, 88);
+        assert_eq!(cfg.gamepad_overlay_x, None);
+        assert_eq!(cfg.gamepad_overlay_y, None);
+        assert_eq!(cfg.gamepad_overlay_device, "");
+        assert_eq!(cfg.gamepad_overlay_body_opacity, 100);
+        assert_eq!(cfg.gamepad_overlay_stick_x, 100);
+        assert_eq!(cfg.gamepad_overlay_stick_y, 100);
+        assert_eq!(cfg.gamepad_overlay_body_color, "");
+        assert_eq!(cfg.gamepad_overlay_contour_color, "");
+        assert_eq!(cfg.gamepad_overlay_bumper_color, "");
+        assert_eq!(cfg.gamepad_overlay_trigger_color, "");
+        assert_eq!(cfg.gamepad_overlay_stick_color, "");
+        assert_eq!(cfg.gamepad_overlay_dpad_color, "");
+        assert_eq!(cfg.gamepad_overlay_face_x, "");
+        assert_eq!(cfg.gamepad_overlay_face_y, "");
+        assert_eq!(cfg.gamepad_overlay_face_b, "");
+        assert_eq!(cfg.gamepad_overlay_face_a, "");
+    }
+
+    #[test]
+    fn tools_fields_round_trip_and_normalize() {
+        let mut cfg = Config::default();
+        cfg.keyboard_overlay = true;
+        cfg.keyboard_overlay_show_ms = false;
+        cfg.keyboard_overlay_layout = "full".to_owned();
+        cfg.keyboard_overlay_scale = 1.35;
+        cfg.keyboard_overlay_x = Some(-120);
+        cfg.keyboard_overlay_y = Some(640);
+        cfg.keyboard_overlay_device = "  \\\\?\\HID#VID_0C45&PID_80B7  ".to_owned();
+        cfg.keyboard_overlay_keys = vec![0x1E, 0x11, 0x1E, 0x011D, 0x4E];
+        cfg.keyboard_overlay_opacity = 35;
+        cfg.gamepad_overlay = true;
+        cfg.gamepad_overlay_scale = 0.8;
+        cfg.gamepad_overlay_opacity = 100;
+        cfg.gamepad_overlay_x = Some(900);
+        cfg.gamepad_overlay_y = Some(-40);
+        cfg.gamepad_overlay_device = "xinput:0".to_owned();
+        let text = serde_json::to_string(&cfg).expect("config should serialize");
+        let mut parsed: Config = serde_json::from_str(&text).expect("config should parse");
+        parsed.normalize();
+        assert!(parsed.keyboard_overlay);
+        assert!(!parsed.keyboard_overlay_show_ms);
+        assert_eq!(parsed.keyboard_overlay_layout, "full");
+        assert_eq!(parsed.keyboard_overlay_scale, 1.35);
+        assert_eq!(parsed.keyboard_overlay_x, Some(-120));
+        assert_eq!(parsed.keyboard_overlay_y, Some(640));
+        assert_eq!(
+            parsed.keyboard_overlay_device,
+            "\\\\?\\HID#VID_0C45&PID_80B7"
+        );
+        assert!(parsed.keyboard_overlay_keys == vec![0x11, 0x1E, 0x4E, 0x011D]);
+        assert_eq!(parsed.keyboard_overlay_opacity, 35);
+        assert!(parsed.gamepad_overlay);
+        assert_eq!(parsed.gamepad_overlay_scale, 0.8);
+        assert_eq!(parsed.gamepad_overlay_opacity, 100);
+        assert_eq!(parsed.gamepad_overlay_x, Some(900));
+        assert_eq!(parsed.gamepad_overlay_y, Some(-40));
+        assert_eq!(parsed.gamepad_overlay_device, "xinput:0");
+
+        let mut bad = Config::default();
+        bad.keyboard_overlay_layout = "numpad-only".to_owned();
+        bad.keyboard_overlay_scale = f32::NAN;
+        bad.gamepad_overlay_scale = 99.0;
+        bad.keyboard_overlay_x = Some(5);
+        bad.keyboard_overlay_y = None;
+        bad.gamepad_overlay_x = None;
+        bad.gamepad_overlay_y = Some(10);
+        bad.keyboard_overlay_device = "bad\ncontrol".to_owned();
+        bad.keyboard_overlay_keys = vec![0x1E, 0xFFFF, 0xFFFF, 0x0000, 0x1E];
+        bad.keyboard_overlay_opacity = 150;
+        bad.gamepad_overlay_opacity = -5;
+        bad.gamepad_overlay_device = "  xinput:1  ".to_owned();
+        bad.normalize();
+        assert_eq!(bad.keyboard_overlay_layout, "tkl");
+        assert_eq!(bad.keyboard_overlay_scale, 1.0);
+        assert_eq!(bad.gamepad_overlay_scale, 2.0);
+        assert_eq!(bad.keyboard_overlay_x, None);
+        assert_eq!(bad.keyboard_overlay_y, None);
+        assert_eq!(bad.gamepad_overlay_x, None);
+        assert_eq!(bad.gamepad_overlay_y, None);
+        assert_eq!(bad.keyboard_overlay_device, "");
+        assert_eq!(bad.keyboard_overlay_keys, vec![0x1E]);
+        assert_eq!(bad.keyboard_overlay_opacity, 100);
+        assert_eq!(bad.gamepad_overlay_opacity, 0);
+        assert_eq!(bad.gamepad_overlay_device, "xinput:1");
+    }
+
+    #[test]
+    fn startup_clears_tools_overlay_toggles_but_keeps_settings() {
+        let mut cfg = Config::default();
+        assert!(!cfg.reset_tools_overlays_for_startup());
+        cfg.keyboard_overlay = true;
+        cfg.keyboard_overlay_show_ms = false;
+        cfg.keyboard_overlay_layout = "full".to_owned();
+        cfg.keyboard_overlay_scale = 1.35;
+        cfg.keyboard_overlay_opacity = 45;
+        cfg.keyboard_overlay_x = Some(120);
+        cfg.keyboard_overlay_y = Some(340);
+        cfg.keyboard_overlay_device = "keyboard-1".to_owned();
+        cfg.keyboard_overlay_keys = vec![0x11, 0x1E];
+        cfg.gamepad_overlay = true;
+        cfg.gamepad_overlay_scale = 0.8;
+        cfg.gamepad_overlay_opacity = 70;
+        cfg.gamepad_overlay_x = Some(900);
+        cfg.gamepad_overlay_y = Some(500);
+        cfg.gamepad_overlay_device = "xinput:1".to_owned();
+        cfg.gamepad_overlay_body_opacity = 40;
+        cfg.gamepad_overlay_stick_x = 150;
+        cfg.gamepad_overlay_stick_y = 70;
+        cfg.gamepad_overlay_body_color = "#112233".to_owned();
+        cfg.gamepad_overlay_contour_color = "#445566".to_owned();
+        cfg.gamepad_overlay_bumper_color = "#778899".to_owned();
+        cfg.gamepad_overlay_trigger_color = "#aabbcc".to_owned();
+        cfg.gamepad_overlay_stick_color = "#ddeeff".to_owned();
+        cfg.gamepad_overlay_dpad_color = "#123456".to_owned();
+        cfg.gamepad_overlay_face_x = "none".to_owned();
+        cfg.gamepad_overlay_face_y = "#abcdef".to_owned();
+        cfg.gamepad_overlay_face_b = "none".to_owned();
+        cfg.gamepad_overlay_face_a = "#00ff88".to_owned();
+
+        assert!(cfg.reset_tools_overlays_for_startup());
+        assert!(!cfg.keyboard_overlay);
+        assert!(!cfg.gamepad_overlay);
+        assert!(!cfg.keyboard_overlay_show_ms);
+        assert_eq!(cfg.keyboard_overlay_layout, "full");
+        assert_eq!(cfg.keyboard_overlay_scale, 1.35);
+        assert_eq!(cfg.keyboard_overlay_opacity, 45);
+        assert_eq!(cfg.keyboard_overlay_x, Some(120));
+        assert_eq!(cfg.keyboard_overlay_y, Some(340));
+        assert_eq!(cfg.keyboard_overlay_device, "keyboard-1");
+        assert_eq!(cfg.keyboard_overlay_keys, vec![0x11, 0x1E]);
+        assert_eq!(cfg.gamepad_overlay_scale, 0.8);
+        assert_eq!(cfg.gamepad_overlay_opacity, 70);
+        assert_eq!(cfg.gamepad_overlay_x, Some(900));
+        assert_eq!(cfg.gamepad_overlay_y, Some(500));
+        assert_eq!(cfg.gamepad_overlay_device, "xinput:1");
+        assert_eq!(cfg.gamepad_overlay_body_opacity, 40);
+        assert_eq!(cfg.gamepad_overlay_stick_x, 150);
+        assert_eq!(cfg.gamepad_overlay_stick_y, 70);
+        assert_eq!(cfg.gamepad_overlay_body_color, "#112233");
+        assert_eq!(cfg.gamepad_overlay_contour_color, "#445566");
+        assert_eq!(cfg.gamepad_overlay_bumper_color, "#778899");
+        assert_eq!(cfg.gamepad_overlay_trigger_color, "#aabbcc");
+        assert_eq!(cfg.gamepad_overlay_stick_color, "#ddeeff");
+        assert_eq!(cfg.gamepad_overlay_dpad_color, "#123456");
+        assert_eq!(cfg.gamepad_overlay_face_x, "none");
+        assert_eq!(cfg.gamepad_overlay_face_y, "#abcdef");
+        assert_eq!(cfg.gamepad_overlay_face_b, "none");
+        assert_eq!(cfg.gamepad_overlay_face_a, "#00ff88");
+    }
+
+    #[test]
+    fn gamepad_customization_reset_keeps_other_settings() {
+        let mut cfg = Config::default();
+        assert!(cfg.gamepad_customization_is_default());
+        assert!(!cfg.reset_gamepad_customization());
+        cfg.gamepad_overlay = true;
+        cfg.gamepad_overlay_scale = 1.4;
+        cfg.gamepad_overlay_opacity = 55;
+        cfg.gamepad_overlay_x = Some(700);
+        cfg.gamepad_overlay_y = Some(400);
+        cfg.gamepad_overlay_device = "xinput:0".to_owned();
+        cfg.gamepad_overlay_body_opacity = 25;
+        cfg.gamepad_overlay_stick_x = 180;
+        cfg.gamepad_overlay_stick_y = 65;
+        cfg.gamepad_overlay_body_color = "#112233".to_owned();
+        cfg.gamepad_overlay_contour_color = "#445566".to_owned();
+        cfg.gamepad_overlay_bumper_color = "#778899".to_owned();
+        cfg.gamepad_overlay_trigger_color = "#aabbcc".to_owned();
+        cfg.gamepad_overlay_stick_color = "#ddeeff".to_owned();
+        cfg.gamepad_overlay_dpad_color = "#123456".to_owned();
+        cfg.gamepad_overlay_face_x = "none".to_owned();
+        cfg.gamepad_overlay_face_y = "#abcdef".to_owned();
+        cfg.gamepad_overlay_face_b = "none".to_owned();
+        cfg.gamepad_overlay_face_a = "#00ff88".to_owned();
+
+        assert!(!cfg.gamepad_customization_is_default());
+        assert!(cfg.reset_gamepad_customization());
+        assert!(cfg.gamepad_customization_is_default());
+        assert!(cfg.gamepad_overlay);
+        assert_eq!(cfg.gamepad_overlay_scale, 1.4);
+        assert_eq!(cfg.gamepad_overlay_opacity, 55);
+        assert_eq!(cfg.gamepad_overlay_x, Some(700));
+        assert_eq!(cfg.gamepad_overlay_y, Some(400));
+        assert_eq!(cfg.gamepad_overlay_device, "xinput:0");
+    }
+
+    #[test]
+    fn gamepad_customization_fields_normalize() {
+        let mut cfg = Config::default();
+        cfg.gamepad_overlay_body_opacity = 250;
+        cfg.gamepad_overlay_stick_x = -10;
+        cfg.gamepad_overlay_stick_y = 999;
+        cfg.gamepad_overlay_body_color = " #ABC ".to_owned();
+        cfg.gamepad_overlay_contour_color = "not-a-color".to_owned();
+        cfg.gamepad_overlay_bumper_color = "#11223344".to_owned();
+        cfg.gamepad_overlay_trigger_color = "   ".to_owned();
+        cfg.gamepad_overlay_face_x = "  NONE ".to_owned();
+        cfg.gamepad_overlay_face_y = "#F0A".to_owned();
+        cfg.gamepad_overlay_face_b = "garbage".to_owned();
+        cfg.gamepad_overlay_face_a = "#123456".to_owned();
+        cfg.normalize();
+        assert_eq!(cfg.gamepad_overlay_body_opacity, 100);
+        assert_eq!(cfg.gamepad_overlay_stick_x, 0);
+        assert_eq!(cfg.gamepad_overlay_stick_y, 200);
+        assert_eq!(cfg.gamepad_overlay_body_color, "#aabbcc");
+        assert_eq!(cfg.gamepad_overlay_contour_color, "");
+        assert_eq!(cfg.gamepad_overlay_bumper_color, "#112233");
+        assert_eq!(cfg.gamepad_overlay_trigger_color, "");
+        assert_eq!(cfg.gamepad_overlay_face_x, "none");
+        assert_eq!(cfg.gamepad_overlay_face_y, "#ff00aa");
+        assert_eq!(cfg.gamepad_overlay_face_b, "");
+        assert_eq!(cfg.gamepad_overlay_face_a, "#123456");
+        cfg.gamepad_overlay_body_opacity = -5;
+        cfg.gamepad_overlay_stick_x = 150;
+        cfg.gamepad_overlay_stick_y = 50;
+        cfg.normalize();
+        assert_eq!(cfg.gamepad_overlay_body_opacity, 0);
+        assert_eq!(cfg.gamepad_overlay_stick_x, 150);
+        assert_eq!(cfg.gamepad_overlay_stick_y, 50);
     }
 }

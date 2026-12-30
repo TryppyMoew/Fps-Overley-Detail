@@ -8,7 +8,7 @@ Frame capture uses ETW (Intel PresentMon 2.6.0) — no injection into games and 
 hooks. Temperatures, clocks, power and VRAM are read by the bundled
 `FOD.Sensors.exe` helper built on LibreHardwareMonitorLib and PawnIO.
 
-**Download:** [latest release](https://github.com/makcim442/Fps-Overley-Detail/releases/latest) — `FOD.exe` (portable, no installation required).
+**Download:** [latest release](https://github.com/TryppyMoew/Fps-Overley-Detail/releases/latest) - `FOD.exe` (portable, no installation required).
 
 ## Features
 
@@ -26,6 +26,17 @@ hooks. Temperatures, clocks, power and VRAM are read by the bundled
 - Live CPU load graphs (16 logical or 8 physical threads) and FPS history.
 - Configurable colors, font size, background transparency and labels.
 - Dark graphite theme with a seven-section sidebar.
+- Tray mode: **X** / **Alt+F4** hides FOD to the system tray and keeps only
+  enabled features running: the overlay and visible floating graph windows keep
+  drawing, capture keeps running in the background even with the overlay off,
+  sensors run only when the overlay, stutter analysis or floating graphs need
+  them, and graph history pauses when no floating graph window is visible. With
+  no active feature the UI, OpenGL and helpers unload into a light dormant tray
+  process; VRAM Watch keeps working there too. Reopen from the tray menu or by
+  launching `FOD.exe`; **Exit** in the tray menu quits completely.
+- **Start with Windows** switch on the Overlay page: launches elevated at
+  Windows sign-in in the light dormant tray mode with no window, rendering,
+  sensors or capture (VRAM Watch still runs there if configured).
 
 ## Quick start
 
@@ -51,7 +62,7 @@ All settings are stored in `%APPDATA%\FPSOverlay\config.json`.
   session event log.
 - **Overlay** — overlay layout, live preview on a game/dark/light background,
   font size 8–28, background transparency, colors and block toggles, labels,
-  position and hotkeys.
+  position and hotkeys, and the **Start with Windows** switch.
 - **Graphs** — CPU load windows and an FPS graph with
   Off / 1 min / 5 min / 15 min / session ranges, plus a per-window FPS list in
   All windows mode.

@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::child_job::ChildJob;
+
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
@@ -193,6 +195,9 @@ fn dominant_app<'a>(frames: impl Iterator<Item = &'a (u64, f64)>) -> Option<u64>
 pub struct PresentMonRunner {
     stop: Arc<AtomicBool>,
     child: Arc<Mutex<Option<Child>>>,
+    /// Kill-on-close job: PresentMon is terminated even if FOD crashes or is
+    /// killed abruptly, without relying on the shutdown callback.
+    _job: Option<ChildJob>,
 }
 
 impl PresentMonRunner {
@@ -203,14 +208,7 @@ impl PresentMonRunner {
         status_tx: Sender<PmEvent>,
         frames: Option<Sender<FrameContext>>,
     ) -> Result<Self, String> {
-        Self::start_inner(
-            exe,
-            process.clone(),
-            process,
-            metrics,
-            status_tx,
-            frames,
-        )
+        Self::start_inner(exe, process.clone(), process, metrics, status_tx, frames)
     }
 
     /// Captures every presenting application. Used as a fallback when
@@ -260,6 +258,7 @@ impl PresentMonRunner {
         command.creation_flags(CREATE_NO_WINDOW);
 
         let child = command.spawn().map_err(|err| err.to_string())?;
+        let job = ChildJob::attach(&child);
         let child = Arc::new(Mutex::new(Some(child)));
         let stop = Arc::new(AtomicBool::new(false));
 
@@ -308,7 +307,11 @@ impl PresentMonRunner {
             })
             .map_err(|err| err.to_string())?;
 
-        Ok(Self { stop, child })
+        Ok(Self {
+            stop,
+            child,
+            _job: job,
+        })
     }
 
     pub fn stop(&self) {

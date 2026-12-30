@@ -29,6 +29,7 @@ use windows_sys::Win32::System::Performance::{
     PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY, PdhAddEnglishCounterW,
     PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW, PdhOpenQueryW,
 };
+use windows_sys::Win32::System::SystemInformation::GetSystemFirmwareTable;
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::Shell::{ExtractIconExW, IsUserAnAdmin, ShellExecuteW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -659,7 +660,18 @@ pub struct RamInventory {
     pub manufacturer: String,
     pub part_number: String,
     pub slot: String,
+    pub bank: String,
     pub kind: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RamSlotInventory {
+    pub label: String,
+    pub channel: String,
+    pub locator: String,
+    pub bank: String,
+    pub populated: bool,
+    pub module: Option<RamInventory>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -687,6 +699,7 @@ pub struct HardwareInventory {
     pub ram_total_bytes: u64,
     pub ram_slots: u32,
     pub ram_modules: Vec<RamInventory>,
+    pub ram_layout: Vec<RamSlotInventory>,
     pub disks: Vec<DiskInventory>,
     pub board: String,
     pub bios: String,
@@ -711,6 +724,8 @@ $ram=@(Get-CimInstance Win32_PhysicalMemory)
 $arr=Get-CimInstance Win32_PhysicalMemoryArray | Select-Object -First 1
 $disk=@(Get-PhysicalDisk)
 if($disk.Count -eq 0){$disk=@(Get-CimInstance -Namespace root\Microsoft\Windows\Storage -ClassName MSFT_PhysicalDisk)}
+$diskLegacy=@()
+if($disk.Count -eq 0){$diskLegacy=@(Get-CimInstance Win32_DiskDrive | Select-Object Index,Model,Size,InterfaceType,MediaType,PNPDeviceID)}
 $board=Get-CimInstance Win32_BaseBoard | Select-Object -First 1
 $bios=Get-CimInstance Win32_BIOS | Select-Object -First 1
 [pscustomobject]@{
@@ -731,6 +746,7 @@ $bios=Get-CimInstance Win32_BIOS | Select-Object -First 1
  ram=@($ram | Select-Object Capacity,Speed,ConfiguredClockSpeed,Manufacturer,PartNumber,DeviceLocator,BankLabel,SMBIOSMemoryType)
  ramSlots=$arr.MemoryDevices
  disks=@($disk | Select-Object DeviceId,FriendlyName,MediaType,BusType,SpindleSpeed,Size)
+ disksLegacy=@($diskLegacy)
  boardManufacturer=$board.Manufacturer
  boardProduct=$board.Product
  biosVendor=$bios.Manufacturer
@@ -756,7 +772,9 @@ $bios=Get-CimInstance Win32_BIOS | Select-Object -First 1
     let start = text.find('{')?;
     let end = text.rfind('}')?;
     let value: serde_json::Value = serde_json::from_str(&text[start..=end]).ok()?;
-    Some(inventory_from_json(&value))
+    let mut inventory = inventory_from_json(&value);
+    apply_smbios_memory(&mut inventory);
+    Some(inventory)
 }
 
 fn inventory_from_json(value: &serde_json::Value) -> HardwareInventory {
@@ -799,44 +817,28 @@ fn inventory_from_json(value: &serde_json::Value) -> HardwareInventory {
         });
     }
 
-    let mut ram_modules = Vec::new();
+    let mut ram_devices = Vec::new();
     let mut ram_total_bytes = 0u64;
     for module in field_array(value, "ram") {
         let size = field_u64(module, "Capacity");
         let speed = field_u64(module, "Speed").min(u32::MAX as u64) as u32;
         let configured = field_u64(module, "ConfiguredClockSpeed").min(u32::MAX as u64) as u32;
-        let kind_code = field_u64(module, "SMBIOSMemoryType");
-        let kind = match kind_code {
-            18 => "DDR",
-            19 => "DDR2",
-            24 => "DDR3",
-            26 => "DDR4",
-            27 => "LPDDR",
-            28 => "LPDDR2",
-            29 => "LPDDR3",
-            30 => "LPDDR4",
-            34 => "DDR5",
-            35 => "LPDDR5",
-            _ => "",
-        }
-        .to_owned();
-        let slot = {
-            let locator = field_str(module, "DeviceLocator");
-            if locator.is_empty() {
-                field_str(module, "BankLabel")
-            } else {
-                locator
-            }
-        };
+        let kind = memory_type_name(field_u64(module, "SMBIOSMemoryType"));
+        let locator = field_str(module, "DeviceLocator");
+        let bank = field_str(module, "BankLabel");
+        let manufacturer = field_str(module, "Manufacturer");
+        let part_number = field_str(module, "PartNumber");
         ram_total_bytes = ram_total_bytes.saturating_add(size);
-        ram_modules.push(RamInventory {
+        ram_devices.push(SmbiosMemoryDevice {
+            locator,
+            bank,
             size_bytes: size,
+            populated: true,
             speed_mhz: speed,
             configured_mhz: configured,
-            manufacturer: field_str(module, "Manufacturer"),
-            part_number: field_str(module, "PartNumber"),
-            slot,
             kind,
+            manufacturer,
+            part_number,
         });
     }
     if ram_total_bytes == 0 {
@@ -845,8 +847,18 @@ fn inventory_from_json(value: &serde_json::Value) -> HardwareInventory {
         }
     }
     let mut ram_slots = field_u64(value, "ramSlots").min(u32::MAX as u64) as u32;
+    let ram_layout = build_ram_layout(&ram_devices);
+    let mut ram_modules: Vec<RamInventory> = ram_layout
+        .iter()
+        .filter_map(|slot| slot.module.clone())
+        .collect();
     if ram_slots == 0 {
-        ram_slots = ram_modules.len() as u32;
+        ram_slots = ram_layout.len() as u32;
+    } else {
+        ram_slots = ram_slots.max(ram_layout.len() as u32);
+    }
+    if ram_modules.is_empty() {
+        ram_modules = Vec::new();
     }
 
     let mut disks = Vec::new();
@@ -868,6 +880,29 @@ fn inventory_from_json(value: &serde_json::Value) -> HardwareInventory {
             kind,
             device_id,
         });
+    }
+    if disks.is_empty() {
+        for disk in field_array(value, "disksLegacy") {
+            let model = field_str(disk, "Model");
+            if model.is_empty() {
+                continue;
+            }
+            let size_bytes = field_u64(disk, "Size");
+            let device_id = field_u64(disk, "Index").min(u32::MAX as u64) as u32;
+            let interface = field_str(disk, "InterfaceType");
+            let media = field_str(disk, "MediaType");
+            let pnp = field_str(disk, "PNPDeviceID");
+            let bus = legacy_disk_bus(&interface, &pnp);
+            let kind = disk_kind(&media, &bus, 0, device_id, &model);
+            disks.push(DiskInventory {
+                model,
+                size_bytes,
+                media,
+                bus,
+                kind,
+                device_id,
+            });
+        }
     }
 
     let board_man = field_str(value, "boardManufacturer");
@@ -895,6 +930,7 @@ fn inventory_from_json(value: &serde_json::Value) -> HardwareInventory {
         ram_total_bytes,
         ram_slots,
         ram_modules,
+        ram_layout,
         disks,
         board: if board.is_empty() {
             tr!("Unknown", "Неизвестно").to_owned()
@@ -923,7 +959,7 @@ fn fallback_inventory() -> HardwareInventory {
             )
         })
         .unwrap_or((0, 0, 0));
-    HardwareInventory {
+    let mut inventory = HardwareInventory {
         os_name: summary.os_full,
         os_version: summary.os_short,
         os_build: String::new(),
@@ -944,11 +980,316 @@ fn fallback_inventory() -> HardwareInventory {
         ram_total_bytes: total_memory,
         ram_slots: 0,
         ram_modules: Vec::new(),
+        ram_layout: Vec::new(),
         disks: Vec::new(),
         board: summary.board,
         bios: tr!("Unknown", "Неизвестно").to_owned(),
         source: tr!("local polling", "локальный опрос").to_owned(),
+    };
+    apply_smbios_memory(&mut inventory);
+    inventory
+}
+
+#[derive(Clone, Debug, Default)]
+struct SmbiosMemoryDevice {
+    locator: String,
+    bank: String,
+    size_bytes: u64,
+    populated: bool,
+    speed_mhz: u32,
+    configured_mhz: u32,
+    kind: String,
+    manufacturer: String,
+    part_number: String,
+}
+
+fn memory_type_name(code: u64) -> String {
+    match code {
+        18 => "DDR",
+        19 => "DDR2",
+        24 => "DDR3",
+        26 => "DDR4",
+        27 => "LPDDR",
+        28 => "LPDDR2",
+        29 => "LPDDR3",
+        30 => "LPDDR4",
+        34 => "DDR5",
+        35 => "LPDDR5",
+        _ => "",
     }
+    .to_owned()
+}
+
+fn apply_smbios_memory(inventory: &mut HardwareInventory) {
+    let devices = read_smbios_table()
+        .map(|raw| parse_smbios_memory_devices(&raw))
+        .unwrap_or_default();
+    if devices.is_empty() {
+        return;
+    }
+    let slots = build_ram_layout(&devices);
+    if slots.is_empty() {
+        return;
+    }
+    let populated: Vec<RamInventory> = slots
+        .iter()
+        .filter_map(|slot| slot.module.clone())
+        .collect();
+    if populated.is_empty() && !inventory.ram_modules.is_empty() {
+        return;
+    }
+    let raw_total: u64 = populated.iter().map(|module| module.size_bytes).sum();
+    if raw_total > 0 {
+        inventory.ram_total_bytes = raw_total;
+    }
+    inventory.ram_slots = inventory.ram_slots.max(slots.len() as u32);
+    inventory.ram_modules = populated;
+    inventory.ram_layout = slots;
+}
+
+fn read_smbios_table() -> Option<Vec<u8>> {
+    const RSMB: u32 = 0x5253_4D42;
+    unsafe {
+        let size = GetSystemFirmwareTable(RSMB, 0, std::ptr::null_mut(), 0);
+        if size < 8 {
+            return None;
+        }
+        let mut raw = vec![0u8; size as usize];
+        let got = GetSystemFirmwareTable(RSMB, 0, raw.as_mut_ptr(), size);
+        if got < 8 || got > size {
+            return None;
+        }
+        raw.truncate(got as usize);
+        Some(raw)
+    }
+}
+
+fn smbios_string(strings: &[String], index: u8) -> String {
+    if index == 0 {
+        return String::new();
+    }
+    strings.get(index as usize - 1).cloned().unwrap_or_default()
+}
+
+fn parse_smbios_memory_devices(raw: &[u8]) -> Vec<SmbiosMemoryDevice> {
+    let mut devices = Vec::new();
+    if raw.len() < 8 {
+        return devices;
+    }
+    let mut pos = 8usize;
+    while pos + 4 <= raw.len() {
+        let structure_type = raw[pos];
+        let length = raw[pos + 1] as usize;
+        if structure_type == 127 {
+            break;
+        }
+        if length < 4 || pos + length > raw.len() {
+            break;
+        }
+        let data = &raw[pos..pos + length];
+
+        let mut strings = Vec::new();
+        let mut p = pos + length;
+        if p + 1 < raw.len() && !(raw[p] == 0 && raw[p + 1] == 0) {
+            while p < raw.len() {
+                let start = p;
+                while p < raw.len() && raw[p] != 0 {
+                    p += 1;
+                }
+                if p >= raw.len() {
+                    break;
+                }
+                strings.push(String::from_utf8_lossy(&raw[start..p]).trim().to_owned());
+                p += 1;
+                if p < raw.len() && raw[p] == 0 {
+                    p += 1;
+                    break;
+                }
+            }
+        } else {
+            p = (p + 2).min(raw.len());
+        }
+
+        if structure_type == 17 && length >= 0x17 {
+            let size_field = u16::from_le_bytes([data[0x0C], data[0x0D]]);
+            let populated = size_field != 0;
+            let size_bytes = match size_field {
+                0 | 0xFFFF => 0,
+                0x7FFF if length >= 0x20 => {
+                    let extended =
+                        u32::from_le_bytes([data[0x1C], data[0x1D], data[0x1E], data[0x1F]])
+                            & 0x7FFF_FFFF;
+                    extended as u64 * 1024 * 1024
+                }
+                0x7FFF => 0,
+                mb => mb as u64 * 1024 * 1024,
+            };
+            let speed_mhz = u16::from_le_bytes([data[0x15], data[0x16]]) as u32;
+            let configured_mhz = if length >= 0x22 {
+                u16::from_le_bytes([data[0x20], data[0x21]]) as u32
+            } else {
+                0
+            };
+            let manufacturer = if length >= 0x18 {
+                smbios_string(&strings, data[0x17])
+            } else {
+                String::new()
+            };
+            let part_number = if length >= 0x1B {
+                smbios_string(&strings, data[0x1A])
+            } else {
+                String::new()
+            };
+            let device = SmbiosMemoryDevice {
+                locator: smbios_string(&strings, data[0x10]),
+                bank: smbios_string(&strings, data[0x11]),
+                size_bytes,
+                populated,
+                speed_mhz,
+                configured_mhz,
+                kind: memory_type_name(data[0x12] as u64),
+                manufacturer,
+                part_number,
+            };
+            if !device.locator.is_empty() || !device.bank.is_empty() || device.populated {
+                devices.push(device);
+            }
+        }
+        pos = p;
+    }
+    devices
+}
+
+fn explicit_slot_label(text: &str) -> Option<String> {
+    let upper = text.to_ascii_uppercase();
+    let bytes = upper.as_bytes();
+    let mut i = 0usize;
+    while i + 1 < bytes.len() {
+        let ch = bytes[i];
+        let digit = bytes[i + 1];
+        if (b'A'..=b'D').contains(&ch) && (b'1'..=b'4').contains(&digit) {
+            let allowed = if i == 0 {
+                true
+            } else {
+                let prev = bytes[i - 1];
+                !prev.is_ascii_alphanumeric() || (prev == b'M' && upper[..i].ends_with("DIMM"))
+            };
+            let after_ok = i + 2 >= bytes.len() || !bytes[i + 2].is_ascii_digit();
+            if allowed && after_ok {
+                return Some(format!("{}{}", ch as char, digit as char));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_dimm_number(text: &str) -> Option<u32> {
+    let upper = text.to_ascii_uppercase();
+    let start = upper.find("DIMM")? + 4;
+    let rest = upper[start..].trim_start_matches(|c: char| {
+        c.is_whitespace() || c == '_' || c == '-' || c == ':' || c == '#'
+    });
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse().ok()
+    }
+}
+
+fn parse_channel(text: &str) -> Option<String> {
+    let upper = text.to_ascii_uppercase();
+    let start = upper.find("CHANNEL")? + "CHANNEL".len();
+    let rest = upper[start..].trim_start_matches(|c: char| {
+        c.is_whitespace() || c == '_' || c == '-' || c == ':' || c == '#'
+    });
+    let first = rest.chars().next()?;
+    if (b'A'..=b'D').contains(&(first as u8)) {
+        Some(first.to_string())
+    } else if let Some(number) = first.to_digit(10) {
+        if number < 4 {
+            Some(((b'A' + number as u8) as char).to_string())
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+fn build_ram_layout(devices: &[SmbiosMemoryDevice]) -> Vec<RamSlotInventory> {
+    let zero_based = devices
+        .iter()
+        .any(|device| parse_dimm_number(&device.locator) == Some(0));
+    let mut slots = Vec::with_capacity(devices.len());
+    for (index, device) in devices.iter().enumerate() {
+        let explicit = explicit_slot_label(&device.locator);
+        let channel = parse_channel(&device.bank)
+            .or_else(|| parse_channel(&device.locator))
+            .or_else(|| {
+                explicit.as_ref().and_then(|label| {
+                    let ch = label.chars().next()?;
+                    (b'A'..=b'D').contains(&(ch as u8)).then(|| ch.to_string())
+                })
+            })
+            .unwrap_or_default();
+        let dimm_number = parse_dimm_number(&device.locator);
+        let sodimm = {
+            let upper = device.locator.to_ascii_uppercase();
+            upper.contains("SODIMM") || upper.contains("SO-DIMM")
+        };
+        let label = if let Some(label) = explicit {
+            label
+        } else if !channel.is_empty() && dimm_number.is_some() {
+            let number = dimm_number.unwrap_or(1);
+            let slot_number = if zero_based { number + 1 } else { number };
+            format!("{channel}{slot_number}")
+        } else if let Some(number) = dimm_number {
+            let slot_number = if zero_based { number + 1 } else { number };
+            format!("{} {slot_number}", if sodimm { "SO-DIMM" } else { "DIMM" })
+        } else if !device.locator.is_empty() {
+            device.locator.clone()
+        } else if !channel.is_empty() {
+            format!("{channel}1")
+        } else {
+            format!("Slot {}", index + 1)
+        };
+        let module = device.populated.then(|| RamInventory {
+            size_bytes: device.size_bytes,
+            speed_mhz: device.speed_mhz,
+            configured_mhz: device.configured_mhz,
+            manufacturer: device.manufacturer.clone(),
+            part_number: device.part_number.clone(),
+            slot: label.clone(),
+            bank: device.bank.clone(),
+            kind: device.kind.clone(),
+        });
+        slots.push(RamSlotInventory {
+            label,
+            channel,
+            locator: device.locator.clone(),
+            bank: device.bank.clone(),
+            populated: device.populated,
+            module,
+        });
+    }
+    slots.sort_by_key(|slot| {
+        let channel = slot.channel.chars().next().map(|c| c as u8).unwrap_or(b'Z');
+        let number = slot
+            .label
+            .chars()
+            .rev()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect::<String>()
+            .parse::<u32>()
+            .unwrap_or(9999);
+        (channel, number)
+    });
+    slots
 }
 
 fn obj_value<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
@@ -1045,6 +1386,28 @@ fn bus_text(value: Option<&serde_json::Value>) -> String {
     .to_owned()
 }
 
+fn legacy_disk_bus(interface: &str, pnp: &str) -> String {
+    let intf = interface.to_ascii_uppercase();
+    let pnp = pnp.to_ascii_uppercase();
+    if pnp.contains("NVME") {
+        return "NVMe".to_owned();
+    }
+    if intf.contains("USB") || pnp.contains("USBSTOR") || pnp.contains("USB\\") {
+        return "USB".to_owned();
+    }
+    if intf.contains("IDE") || intf.contains("ATA") || intf.contains("SATA") {
+        return "SATA".to_owned();
+    }
+    if intf.contains("SCSI") {
+        return "SCSI".to_owned();
+    }
+    if interface.trim().is_empty() {
+        "Unknown".to_owned()
+    } else {
+        interface.trim().to_owned()
+    }
+}
+
 fn disk_kind(media: &str, bus: &str, spindle: u64, device_id: u32, model: &str) -> String {
     let media_upper = media.to_uppercase();
     let bus_upper = bus.to_uppercase();
@@ -1060,12 +1423,13 @@ fn disk_kind(media: &str, bus: &str, spindle: u64, device_id: u32, model: &str) 
     };
     if rotational.is_none() {
         let model_upper = model.to_uppercase();
-        if model_upper.contains("SSD") || model_upper.contains("NVME") {
+        if model_upper.contains("SSD") || model_upper.contains("NVME") || nvme {
             rotational = Some(false);
         } else if model_upper.starts_with("WD")
             || model_upper.starts_with("ST")
             || model_upper.contains("HDWD")
-            || model_upper.starts_with("MQ01")
+            || model_upper.contains("HDD")
+            || model_upper.contains("MQ01")
         {
             rotational = Some(true);
         }
@@ -1238,4 +1602,132 @@ fn icon_to_bitmap(icon: windows_sys::Win32::UI::WindowsAndMessaging::HICON) -> O
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn memory_device(locator: &str, bank: &str, size_gb: u64) -> SmbiosMemoryDevice {
+        SmbiosMemoryDevice {
+            locator: locator.to_owned(),
+            bank: bank.to_owned(),
+            size_bytes: size_gb * 1024 * 1024 * 1024,
+            populated: size_gb > 0,
+            speed_mhz: 3200,
+            configured_mhz: 3200,
+            kind: "DDR4".to_owned(),
+            manufacturer: if size_gb > 0 {
+                "Kingston".to_owned()
+            } else {
+                String::new()
+            },
+            part_number: if size_gb > 0 {
+                "KF432C16BB/8".to_owned()
+            } else {
+                String::new()
+            },
+        }
+    }
+
+    #[test]
+    fn channel_dimm_numbers_map_to_board_slots() {
+        let devices = vec![
+            memory_device("DIMM 0", "P0 CHANNEL A", 0),
+            memory_device("DIMM 1", "P0 CHANNEL A", 8),
+            memory_device("DIMM 0", "P0 CHANNEL B", 0),
+            memory_device("DIMM 1", "P0 CHANNEL B", 8),
+        ];
+        let layout = build_ram_layout(&devices);
+        let labels: Vec<&str> = layout.iter().map(|slot| slot.label.as_str()).collect();
+        assert_eq!(labels, ["A1", "A2", "B1", "B2"]);
+        let populated: Vec<&str> = layout
+            .iter()
+            .filter(|slot| slot.populated)
+            .map(|slot| slot.label.as_str())
+            .collect();
+        assert_eq!(populated, ["A2", "B2"]);
+    }
+
+    #[test]
+    fn populated_a1_a2_and_explicit_labels() {
+        let devices = vec![
+            memory_device("DIMM 0", "P0 CHANNEL A", 8),
+            memory_device("DIMM 1", "P0 CHANNEL A", 8),
+            memory_device("DIMM 0", "P0 CHANNEL B", 0),
+            memory_device("DIMM 1", "P0 CHANNEL B", 0),
+        ];
+        let layout = build_ram_layout(&devices);
+        let populated: Vec<&str> = layout
+            .iter()
+            .filter(|slot| slot.populated)
+            .map(|slot| slot.label.as_str())
+            .collect();
+        assert_eq!(populated, ["A1", "A2"]);
+
+        let explicit = vec![
+            memory_device("DIMM_A1", "Channel A", 16),
+            memory_device("DIMM_B1", "Channel B", 16),
+        ];
+        let layout = build_ram_layout(&explicit);
+        let labels: Vec<&str> = layout.iter().map(|slot| slot.label.as_str()).collect();
+        assert_eq!(labels, ["A1", "B1"]);
+        assert_eq!(layout[0].channel, "A");
+    }
+
+    #[test]
+    fn smbios_type17_parses_strings_and_size() {
+        let mut raw = vec![0u8; 8];
+        let mut data = vec![0u8; 0x22];
+        data[0] = 17;
+        data[1] = 0x22;
+        data[0x0C..0x0E].copy_from_slice(&8192u16.to_le_bytes());
+        data[0x10] = 1;
+        data[0x11] = 2;
+        data[0x12] = 26;
+        data[0x15..0x17].copy_from_slice(&3200u16.to_le_bytes());
+        data[0x17] = 3;
+        data[0x1A] = 4;
+        data[0x20..0x22].copy_from_slice(&3200u16.to_le_bytes());
+        raw.extend_from_slice(&data);
+        raw.extend_from_slice(b"DIMM 1\0P0 CHANNEL A\0Kingston\0KF432C16BB/8\0\0");
+        raw.extend_from_slice(&[127, 4, 0, 0, 0, 0]);
+        let devices = parse_smbios_memory_devices(&raw);
+        assert_eq!(devices.len(), 1);
+        let device = &devices[0];
+        assert_eq!(device.locator, "DIMM 1");
+        assert_eq!(device.bank, "P0 CHANNEL A");
+        assert_eq!(device.size_bytes, 8 * 1024 * 1024 * 1024);
+        assert_eq!(device.kind, "DDR4");
+        assert_eq!(device.part_number, "KF432C16BB/8");
+        assert!(device.populated);
+    }
+
+    #[test]
+    fn legacy_disk_bus_and_kind_fallbacks() {
+        assert_eq!(
+            legacy_disk_bus("SCSI", r"SCSI\DISK&VEN_NVME&PROD_WDC_PC_SN530"),
+            "NVMe"
+        );
+        assert_eq!(legacy_disk_bus("IDE", r"SCSI\DISK&VEN_WDC"), "SATA");
+        assert_eq!(legacy_disk_bus("USB", r"USBSTOR\DISK&VEN_TOSHIBA"), "USB");
+        assert_eq!(
+            disk_kind("Fixed hard disk media", "NVMe", 0, 999, "WDC PC SN530"),
+            "NVMe SSD"
+        );
+        assert_eq!(
+            disk_kind("Fixed hard disk media", "SATA", 0, 999, "TOSHIBA HDWD105"),
+            "HDD"
+        );
+        assert_eq!(
+            disk_kind(
+                "External hard disk media",
+                "USB",
+                0,
+                999,
+                "TOSHIBA MQ01ABD032 USB Device"
+            ),
+            "USB HDD"
+        );
+    }
 }

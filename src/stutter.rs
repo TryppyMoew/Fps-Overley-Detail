@@ -928,9 +928,10 @@ impl StutterEngine {
             let stop = Arc::clone(&stop);
             let target = Arc::clone(&target);
             let capture_active = Arc::clone(&capture_active);
+            let settings = Arc::clone(&settings);
             thread::Builder::new()
                 .name("stutter-focus".to_owned())
-                .spawn(move || focus_loop(control, stop, target, capture_active))
+                .spawn(move || focus_loop(control, stop, target, capture_active, settings))
                 .expect("stutter focus thread")
         };
 
@@ -1071,12 +1072,14 @@ fn focus_loop(
     stop: Arc<AtomicBool>,
     target: Arc<Mutex<Option<String>>>,
     capture_active: Arc<AtomicBool>,
+    settings: Arc<Mutex<StutterSettings>>,
 ) {
     let own_pid = std::process::id();
     let mut last: Option<Option<u32>> = None;
     while !stop.load(Ordering::SeqCst) {
         thread::sleep(Duration::from_millis(500));
-        if !capture_active.load(Ordering::SeqCst) {
+        let enabled = settings.lock().map(|s| s.enabled).unwrap_or(false);
+        if !enabled || !capture_active.load(Ordering::SeqCst) {
             if last != Some(None) {
                 let _ = control.send(Control::Focus(None));
                 last = Some(None);

@@ -4,10 +4,12 @@ use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
 
+use crate::child_job::ChildJob;
 use windows_sys::Win32::System::Performance::{
     PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY, PdhAddEnglishCounterW,
     PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW, PdhOpenQueryW,
@@ -47,13 +49,42 @@ impl SensorSnapshot {
 
 pub struct SensorReader {
     snapshot: Arc<Mutex<SensorSnapshot>>,
+    exe: Option<PathBuf>,
+    /// Kill-on-close job for FOD.Sensors. When FOD exits, crashes or is
+    /// killed, Windows closes the job and terminates the helper, so no
+    /// orphaned FOD.Sensors process is left behind. The next launch starts a
+    /// fresh helper in its own job.
+    helper_job: Option<ChildJob>,
+    /// True after a start attempt until `stop()`. Prevents respawning the
+    /// helper every frame when it is unavailable or failed to start.
+    active: bool,
+    /// Incremented on every stop so reader threads of a stopped helper cannot
+    /// overwrite the snapshot after a restart.
+    epoch: Arc<AtomicU64>,
 }
 
 impl SensorReader {
     pub fn start() -> Self {
-        let snapshot = Arc::new(Mutex::new(SensorSnapshot::default()));
-        let Some(exe) = find_sensor_exe() else {
-            return Self { snapshot };
+        let mut reader = Self {
+            snapshot: Arc::new(Mutex::new(SensorSnapshot::default())),
+            exe: find_sensor_exe(),
+            helper_job: None,
+            active: false,
+            epoch: Arc::new(AtomicU64::new(0)),
+        };
+        reader.ensure_running();
+        reader
+    }
+
+    /// Starts FOD.Sensors once if it is not active. The shared snapshot stays
+    /// the same across stop/start cycles, so StutterEngine keeps a valid view.
+    pub fn ensure_running(&mut self) {
+        if self.active {
+            return;
+        }
+        self.active = true;
+        let Some(exe) = self.exe.clone() else {
+            return;
         };
         let mut command = Command::new(exe);
         command
@@ -66,17 +97,24 @@ impl SensorReader {
             command.creation_flags(CREATE_NO_WINDOW);
         }
         let Ok(mut child) = command.spawn() else {
-            return Self { snapshot };
+            return;
         };
+        let helper_job = ChildJob::attach(&child);
         let Some(stdout) = child.stdout.take() else {
-            return Self { snapshot };
+            self.helper_job = helper_job;
+            return;
         };
-        let thread_snapshot = Arc::clone(&snapshot);
+        let thread_snapshot = Arc::clone(&self.snapshot);
+        let thread_epoch = Arc::clone(&self.epoch);
+        let my_epoch = thread_epoch.load(Ordering::SeqCst);
         thread::Builder::new()
             .name("fod-sensors".to_owned())
             .spawn(move || {
                 let reader = BufReader::new(stdout);
                 for line in reader.lines().map_while(Result::ok) {
+                    if thread_epoch.load(Ordering::SeqCst) != my_epoch {
+                        break;
+                    }
                     let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
                         continue;
                     };
@@ -111,7 +149,21 @@ impl SensorReader {
                 let _ = child.wait();
             })
             .ok();
-        Self { snapshot }
+        self.helper_job = helper_job;
+    }
+
+    /// Stops the sensor helper immediately by closing its kill-on-close job.
+    /// A later `ensure_running()` starts a fresh helper for the same snapshot.
+    pub fn stop(&mut self) {
+        if !self.active && self.helper_job.is_none() {
+            return;
+        }
+        self.active = false;
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        self.helper_job = None;
+        if let Ok(mut lock) = self.snapshot.lock() {
+            *lock = SensorSnapshot::default();
+        }
     }
 
     pub fn snapshot(&self) -> SensorSnapshot {

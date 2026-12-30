@@ -285,6 +285,9 @@ pub enum Icon {
     Close,
     ChevronLeft,
     Globe,
+    Tools,
+    Keyboard,
+    Gamepad,
 }
 
 pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32, width: f32) {
@@ -429,6 +432,46 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
                 ));
             }
         }
+        Icon::Tools => {
+            // Wrench with an open jaw; simple and readable at 15-18 px.
+            painter.add(egui::Shape::line(
+                vec![p(4.5, 19.5), p(13.0, 11.0)],
+                Stroke::new((width * 1.35 * s).max(1.2), color),
+            ));
+            painter.circle_stroke(
+                p(16.2, 7.8),
+                4.4 * s,
+                Stroke::new((width * 1.35 * s).max(1.2), color),
+            );
+            line(&[(15.2, 3.0), (18.0, 6.2), (20.6, 4.2)]);
+            painter.circle_filled(p(4.4, 19.6), (1.6 * s).max(1.0), color);
+        }
+        Icon::Keyboard => {
+            painter.rect_stroke(
+                r(2.0, 6.0, 20.0, 12.0),
+                CornerRadius::same((2.5 * s) as u8),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            for y in [9.2, 12.2] {
+                for x in [5.2, 8.2, 11.2, 14.2, 17.2] {
+                    painter.circle_filled(p(x, y), (1.0 * s).max(0.7), color);
+                }
+            }
+            line(&[(7.2, 15.4), (16.8, 15.4)]);
+        }
+        Icon::Gamepad => {
+            painter.rect_stroke(
+                r(2.0, 6.5, 20.0, 11.0),
+                CornerRadius::same((5.0 * s) as u8),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            line(&[(6.0, 12.0), (10.0, 12.0)]);
+            line(&[(8.0, 10.0), (8.0, 14.0)]);
+            painter.circle_filled(p(15.4, 10.8), (1.25 * s).max(0.8), color);
+            painter.circle_filled(p(17.8, 13.2), (1.25 * s).max(0.8), color);
+        }
     }
 }
 
@@ -525,12 +568,19 @@ pub fn section_title(ui: &mut Ui, text: &str) {
 }
 
 /// Compact collapsible section: the whole header row is clickable.
+/// The open state lives in egui temporary memory for the session.
 pub fn section(ui: &mut Ui, id: &str, title: &str, default_open: bool, add: impl FnOnce(&mut Ui)) {
     let id = ui.make_persistent_id(("fod_section", id));
     let mut open = ui
         .ctx()
         .data(|data| data.get_temp::<bool>(id))
         .unwrap_or(default_open);
+    section_state(ui, title, &mut open, add);
+    ui.ctx().data_mut(|data| data.insert_temp(id, open));
+}
+
+/// Collapsible section whose open state is owned by the caller.
+pub fn section_state(ui: &mut Ui, title: &str, open: &mut bool, add: impl FnOnce(&mut Ui)) {
     egui::Frame::NONE
         .fill(CARD)
         .stroke(Stroke::new(1.0, BORDER))
@@ -553,7 +603,7 @@ pub fn section(ui: &mut Ui, id: &str, title: &str, default_open: bool, add: impl
             );
             let chevron = header.right_center() + Vec2::new(-8.0, 0.0);
             let color = if response.hovered() { TEXT } else { FAINT };
-            if open {
+            if *open {
                 painter.add(egui::Shape::line(
                     vec![
                         egui::pos2(chevron.x - 3.5, chevron.y - 2.0),
@@ -576,10 +626,9 @@ pub fn section(ui: &mut Ui, id: &str, title: &str, default_open: bool, add: impl
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
             if response.clicked() {
-                open = !open;
-                ui.ctx().data_mut(|data| data.insert_temp(id, open));
+                *open = !*open;
             }
-            if open {
+            if *open {
                 ui.add_space(3.0);
                 add(ui);
                 ui.add_space(2.0);
@@ -1711,6 +1760,7 @@ pub fn keycap(ui: &mut Ui, text: &str) {
 
 pub fn slider_row(
     ui: &mut Ui,
+    id: &str,
     label: &str,
     value: &mut i32,
     min: i32,
@@ -1740,7 +1790,7 @@ pub fn slider_row(
     );
     let response = ui.interact(
         interaction,
-        ui.id().with(("fod_slider", label)),
+        ui.id().with(("fod_slider", id)),
         Sense::click_and_drag(),
     );
     let mut changed = false;
@@ -1777,7 +1827,157 @@ pub fn slider_row(
     changed
 }
 
+/// Slider row with compact `-` / `+` buttons that step the value by `step`.
+#[allow(clippy::too_many_arguments)]
+pub fn stepper_slider_row(
+    ui: &mut Ui,
+    id: &str,
+    label: &str,
+    value: &mut i32,
+    min: i32,
+    max: i32,
+    step: i32,
+    suffix: &str,
+    color: Color32,
+) -> bool {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 31.0), Sense::hover());
+    let painter = ui.painter();
+    painter.text(
+        rect.left_center(),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::new(10.0, FontFamily::Proportional),
+        Color32::from_rgb(0xb8, 0xc3, 0xd0),
+    );
+    let label_w = 90.0;
+    let value_w = 46.0;
+    let button_w = 20.0;
+    let button_gap = 4.0;
+    let minus_rect = Rect::from_center_size(
+        egui::pos2(rect.left() + label_w + button_w * 0.5, rect.center().y),
+        Vec2::splat(button_w),
+    );
+    let plus_rect = Rect::from_center_size(
+        egui::pos2(rect.right() - value_w - button_w * 0.5, rect.center().y),
+        Vec2::splat(button_w),
+    );
+    let track = Rect::from_min_max(
+        egui::pos2(minus_rect.right() + button_gap, rect.center().y - 1.5),
+        egui::pos2(plus_rect.left() - button_gap, rect.center().y + 1.5),
+    );
+    let minus = ui.interact(
+        minus_rect,
+        ui.id().with(("fod_step_minus", id)),
+        Sense::click(),
+    );
+    let plus = ui.interact(
+        plus_rect,
+        ui.id().with(("fod_step_plus", id)),
+        Sense::click(),
+    );
+    let interaction = Rect::from_min_max(
+        egui::pos2(track.left() - 2.0, rect.top()),
+        egui::pos2(track.right() + 2.0, rect.bottom()),
+    );
+    let response = ui.interact(
+        interaction,
+        ui.id().with(("fod_slider", id)),
+        Sense::click_and_drag(),
+    );
+    let mut changed = false;
+    if minus.clicked() {
+        let new_value = (*value - step).clamp(min, max);
+        if new_value != *value {
+            *value = new_value;
+            changed = true;
+        }
+    }
+    if plus.clicked() {
+        let new_value = (*value + step).clamp(min, max);
+        if new_value != *value {
+            *value = new_value;
+            changed = true;
+        }
+    }
+    if response.dragged() || response.clicked() {
+        if let Some(pointer) = response.interact_pointer_pos() {
+            let t = ((pointer.x - track.left()) / track.width().max(1.0)).clamp(0.0, 1.0);
+            let new_value = min + ((max - min) as f32 * t).round() as i32;
+            if new_value != *value {
+                *value = new_value;
+                changed = true;
+            }
+        }
+    }
+    let t = ((*value - min) as f32 / (max - min).max(1) as f32).clamp(0.0, 1.0);
+    painter.rect_filled(track, CornerRadius::same(2), TRACK);
+    painter.rect_filled(
+        Rect::from_min_size(track.min, Vec2::new(track.width() * t, track.height())),
+        CornerRadius::same(2),
+        with_alpha(color, 220),
+    );
+    let knob = egui::pos2(track.left() + track.width() * t, track.center().y);
+    painter.circle_filled(knob, 5.5, color);
+    painter.circle_stroke(knob, 5.5, Stroke::new(2.0, BG));
+    for (button_rect, button_response, glyph) in
+        [(minus_rect, &minus, "-"), (plus_rect, &plus, "+")]
+    {
+        let hovered = button_response.hovered();
+        let pressed = button_response.is_pointer_button_down_on();
+        painter.rect_filled(
+            button_rect,
+            CornerRadius::same(6),
+            if pressed {
+                with_alpha(color, 55)
+            } else if hovered {
+                CARD2
+            } else {
+                TRACK
+            },
+        );
+        painter.rect_stroke(
+            button_rect,
+            CornerRadius::same(6),
+            Stroke::new(
+                1.0,
+                if hovered {
+                    with_alpha(color, 180)
+                } else {
+                    BORDER
+                },
+            ),
+            egui::StrokeKind::Inside,
+        );
+        painter.text(
+            button_rect.center(),
+            Align2::CENTER_CENTER,
+            glyph,
+            FontId::new(12.0, FontFamily::Proportional),
+            if hovered { color } else { MUTED },
+        );
+        if hovered {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+    }
+    painter.text(
+        rect.right_center(),
+        Align2::RIGHT_CENTER,
+        format!("{value}{suffix}"),
+        FontId::new(9.5, FontFamily::Monospace),
+        MUTED,
+    );
+    if response.hovered() || response.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    changed
+}
+
 pub fn color_dot(ui: &mut Ui, color: &mut Color32, size: f32) -> bool {
+    color_dot_titled(ui, color, size, tr!("Block color", "Цвет блока"))
+}
+
+pub fn color_dot_titled(ui: &mut Ui, color: &mut Color32, size: f32, title: &str) -> bool {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     let painter = ui.painter();
     painter.circle_filled(rect.center(), size * 0.32, with_alpha(*color, 34));
@@ -1796,7 +1996,7 @@ pub fn color_dot(ui: &mut Ui, color: &mut Color32, size: f32) -> bool {
             ui.set_min_width(232.0);
             ui.spacing_mut().slider_width = 208.0;
             ui.label(
-                RichText::new(tr!("Block color", "Цвет блока"))
+                RichText::new(title)
                     .size(10.0)
                     .color(MUTED)
                     .family(semibold_family()),
